@@ -11,7 +11,6 @@ import time
 import uuid
 from collections.abc import Mapping
 from datetime import tzinfo
-from types import SimpleNamespace
 from typing import Any, Dict, List
 
 from scope_recall.contracts import ContractError, validate_model_request
@@ -20,8 +19,9 @@ from scope_recall.core.handoff import tool_schemas as handoff_schemas
 from scope_recall.core.read_views import DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_ITEMS
 from scope_recall.core.trace import fence_trace_epoch, trace_tool_schema
 
-from ..clients import local_endpoint, store_service
+from ..clients import local_endpoint
 from ..clients.hook_answer import server_own_vector_fault
+from ..credential_sources import resident_launch_env_file
 from ..runtime_wiring import (
     FORGET_GUIDANCE,
     INSPECT_GUIDANCE,
@@ -335,13 +335,16 @@ def _cold_start_hermes_resident(
     wait_cap = min(_RESIDENT_COLD_WAIT_MAX_S, budget_seconds - _RESIDENT_COLD_RECALL_RESERVE_S)
     if wait_cap <= 0:
         return None
-    try:
-        env_file = store_service.resident_env_file(
-            identity.binding, SimpleNamespace(home=identity.hermes_home, host="hermes")
-        )
-    except Exception:  # noqa: BLE001 - cold start falls back cleanly if env lookup fails
-        env_file = None
-    launch = local_endpoint.ensure_resident(identity.hermes_home, "hermes", minutes=minutes, env_file=env_file)
+    from ...runtime.worker_launch import resident_environment
+
+    env_file = resident_launch_env_file(identity.binding, home=identity.hermes_home, host="hermes")
+    launch = local_endpoint.ensure_resident(
+        identity.hermes_home,
+        "hermes",
+        minutes=minutes,
+        env_file=env_file,
+        environment=resident_environment(),
+    )
     if launch == "recent" and not _recent_launch_still_warming(identity.hermes_home, "hermes"):
         return None
     if launch not in {"started", "recent", "running"} and not launch.startswith("replaced:"):

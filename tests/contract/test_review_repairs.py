@@ -379,3 +379,197 @@ def test_host_comparison_never_receives_held_facts(app, monkeypatch):
         host_memory_entries=("TEST-project palette green",),
     )
     assert old.ref in compared
+
+
+def unregistered_candidate(core, ctx):
+    from scope_recall.core.claims import Qualification
+
+    source = capture(core, ctx, "TEST-normal palette yellow.")
+    proposal = draft(source, "yellow", subject="TEST-normal", predicate="palette")
+    with core.storage.write(ctx) as tx:
+        return tx.claims.append(
+            "TEST-scope",
+            proposal,
+            Qualification("proposed", "inferred_suggestion", "TEST_candidate"),
+            recorded_at=core.clock.utc_now(),
+        )
+
+
+def count(tx, sql, params=()):
+    return tx._check().execute(sql, params).fetchone()[0]
+
+
+def candidate_counts(tx, ref):
+    return (
+        count(tx, "SELECT count(*) FROM candidate_evaluations WHERE candidate_ref=?", (ref,)),
+        count(
+            tx,
+            "SELECT count(*) FROM work_items WHERE work_type='evaluate_candidate' AND subject_ref=?",
+            ("candidate:" + ref,),
+        ),
+    )
+
+
+def lifecycle_state(tx, ref, revision):
+    row = (
+        tx._check()
+        .execute(
+            "SELECT processing_state FROM candidate_lifecycle WHERE candidate_ref=? AND candidate_revision=?",
+            (ref, revision),
+        )
+        .fetchone()
+    )
+    return row["processing_state"] if row else None
+
+
+def test_backfill_skips_owner_review_required_heads(app):
+    core, ctx = app
+    api = owner(app)
+    api.set_review_policy("TEST-scope", True, expected_version=0)
+    source = capture(core, ctx, "TEST-project palette green.")
+    held = accept(core, ctx, draft(source, "green")).items[0]
+    assert held.state == "proposed"
+    api.set_review_policy("TEST-scope", False, expected_version=1)
+    with core.storage.write(ctx) as tx:
+        assert tx.candidates.backfill(now=core.clock.utc_now(), limit=8) == 0
+        assert count(tx, "SELECT count(*) FROM candidate_lifecycle") == 0
+        assert count(tx, "SELECT count(*) FROM candidate_evaluations") == 0
+        assert count(tx, "SELECT count(*) FROM work_items WHERE work_type='evaluate_candidate'") == 0
+    item = next(i for i in api.reviews(source="fact")["items"] if i["key"][1] == held.ref)
+    assert item["key"] == ["fact", held.ref, held.revision]
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_backfill_skips_owner_reviewed_heads_but_keeps_automatic_candidates(app, decision):
+    core, ctx = app
+    api = owner(app)
+    api.set_review_policy("TEST-scope", True, expected_version=0)
+    source = capture(core, ctx, "TEST-project palette green.")
+    held = accept(core, ctx, draft(source, "green")).items[0]
+    assert held.state == "proposed"
+    item = next(i for i in api.reviews(source="fact")["items"] if i["key"][1] == held.ref)
+    api.review_decide(item["key"], decision, expected_version=item["version"])
+    api.set_review_policy("TEST-scope", False, expected_version=1)
+    normal = unregistered_candidate(core, ctx)
+    with core.storage.write(ctx) as tx:
+        filled = tx.candidates.backfill(now=core.clock.utc_now(), limit=8)
+        assert filled == 1
+        rows = (
+            tx._check()
+            .execute("SELECT candidate_ref,candidate_revision,processing_state FROM candidate_lifecycle")
+            .fetchall()
+        )
+        assert [tuple(row) for row in rows] == [(normal.ref, normal.revision, "pending_evaluation")]
+        assert candidate_counts(tx, normal.ref) == (1, 1)
+        assert candidate_counts(tx, held.ref) == (0, 0)
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_explicit_register_keeps_owner_review_heads_unqueued_and_reviewable(app, decision):
+    core, ctx = app
+    api = owner(app)
+    api.set_review_policy("TEST-scope", True, expected_version=0)
+    source = capture(core, ctx, "TEST-project palette green.")
+    held = accept(core, ctx, draft(source, "green")).items[0]
+    assert held.state == "proposed"
+    with core.storage.write(ctx) as tx:
+        registration = tx.candidates.register(held.ref, held.revision, observed_at=core.clock.utc_now())
+        assert registration.work_queued is False
+        assert candidate_counts(tx, held.ref) == (0, 0)
+    item = next(i for i in api.reviews(source="fact")["items"] if i["key"][1] == held.ref)
+    api.review_decide(item["key"], decision, expected_version=item["version"])
+    api.set_review_policy("TEST-scope", False, expected_version=1)
+    if decision == "reject":
+        with core.storage.write(ctx) as tx:
+            again = tx.candidates.register(held.ref, held.revision, observed_at=core.clock.utc_now())
+            assert again.work_queued is False
+            assert candidate_counts(tx, held.ref) == (0, 0)
+
+    normal = unregistered_candidate(core, ctx)
+    with core.storage.write(ctx) as tx:
+        registration = tx.candidates.register(normal.ref, normal.revision, observed_at=core.clock.utc_now())
+        assert registration.work_queued is True
+        assert lifecycle_state(tx, normal.ref, normal.revision) == "pending_evaluation"
+        assert candidate_counts(tx, normal.ref) == (1, 1)
+    active_src = capture(core, ctx, "TEST-explicit palette yellow.")
+    active = accept(core, ctx, draft(active_src, "yellow", subject="TEST-explicit", predicate="palette")).items[0]
+    assert core.current_claim(ctx, active.ref).state == "active"
+    with core.storage.read(ctx) as tx:
+        assert lifecycle_state(tx, active.ref, active.revision) == "resolved"
+        assert candidate_counts(tx, active.ref) == (0, 0)
+
+
+def review_claim(source, start, end, **changes):
+    text = source.event["content"]
+    proposal = draft(
+        source,
+        "blue",
+        quote_override=text[start:end],
+        predicate="palette",
+        kind="fact",
+        statement_kind="assertion",
+        **changes,
+    )
+    proposal["evidence_spans"][0].update(start=start, end=end)
+    return proposal
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_owner_review_replay_keeps_same_decision_across_quote_ranges(app, decision):
+    core, ctx = app
+    api = owner(app)
+    api.set_review_policy("TEST-scope", True, expected_version=0)
+    source = capture(core, ctx, "TEST-project palette blue.")
+    text = source.event["content"]
+    value_at = text.index("blue")
+    narrow = text.index("palette"), text.index(".", value_at)
+    wider = text.index("TEST-project"), len(text)
+    pending = accept(core, ctx, review_claim(source, *narrow)).items[0]
+    assert pending.state == "proposed"
+    replay = accept(core, ctx, review_claim(source, *wider)).items[0]
+    assert (replay.ref, replay.revision, replay.state) == (pending.ref, pending.revision, "proposed")
+    assert len(api.reviews(source="fact")["items"]) == 1
+    item = api.reviews(source="fact")["items"][0]
+    api.review_decide(item["key"], decision, expected_version=item["version"])
+    assert api.reviews(source="fact")["items"] == []
+    assert (core.current_claim(ctx, pending.ref) is None) == (decision == "reject")
+    replayed = accept(core, ctx, review_claim(source, *wider)).items[0]
+    assert (replayed.ref, replayed.revision) == (pending.ref, pending.revision)
+    assert api.reviews(source="fact")["items"] == []
+    api.set_review_policy("TEST-scope", False, expected_version=1)
+    replay = accept(core, ctx, review_claim(source, *wider)).items[0]
+    assert (replay.ref, replay.revision) == (pending.ref, pending.revision)
+    assert api.reviews(source="fact")["items"] == []
+
+
+@pytest.mark.parametrize("case", ["position", "condition", "source"])
+def test_owner_review_evidence_replay_keeps_distinct_evidence_separate(app, case):
+    core, ctx = app
+    api = owner(app)
+    api.set_review_policy("TEST-scope", True, expected_version=0)
+    if case == "position":
+        source = capture(core, ctx, "TEST-project palette blue. TEST-project palette blue.")
+        text = source.event["content"]
+        first_end = text.index(".", text.index("blue")) + 1
+        claims = (
+            review_claim(source, 0, first_end),
+            review_claim(source, text.index("TEST-project", first_end), len(text)),
+        )
+    elif case == "condition":
+        source = capture(core, ctx, "TEST-project palette blue when TEST.")
+        text = source.event["content"]
+        span = text.index("palette"), len(text)
+        claims = (
+            review_claim(source, *span),
+            review_claim(source, *span, conditions=["when TEST"]),
+        )
+    else:
+        source = capture(core, ctx, "TEST-project palette blue.")
+        text = source.event["content"]
+        span = text.index("palette"), text.index(".", text.index("blue"))
+        other = capture(core, ctx, text)
+        claims = (review_claim(source, *span), review_claim(other, *span))
+    items = [accept(core, ctx, claim).items[0] for claim in claims]
+    assert all(item.state == "proposed" for item in items)
+    assert (items[0].ref, items[0].revision) != (items[1].ref, items[1].revision)
+    assert len(api.reviews(source="fact")["items"]) == 2

@@ -100,27 +100,33 @@ def _refresh_postings(conn: sqlite3.Connection, *, apply: bool) -> tuple[dict[st
     )
     term_delta: Counter[str] = Counter()
     for page in _tool_source_pages(conn):
-        existing_by_source = lexical_index.terms_for_sources(conn, page)
+        existing_by_source = lexical_index.postings_for_sources(conn, page)
         for source, (keep, may_add) in page.items():
-            existing = existing_by_source[source]
+            existing, orphan_postings = existing_by_source[source]
             if not may_add:
                 # A historically unfiltered body can only surrender old postings.
                 allowed = set(keep)
                 keep = tuple(term for term in existing if term in allowed)
-            stats["postings_before"] += len(existing)
+            stats["postings_before"] += len(existing) + orphan_postings
             stats["postings_after"] += len(keep)
-            if existing == keep:
+            if existing == keep and orphan_postings == 0:
                 stats["sources_current"] += 1
                 continue
             removed = set(existing).difference(keep)
             added = set(keep).difference(existing)
+            expected_removed = len(removed) + orphan_postings
             stats["sources_rebuilt"] += 1
-            stats["postings_removed"] += len(removed)
+            stats["postings_removed"] += expected_removed
             stats["postings_added"] += len(added)
             if apply:
+                actual_removed = lexical_index.unindex_beyond(conn, source, keep)
+                if actual_removed != expected_removed:
+                    raise BackupError(
+                        "tool posting selection changed on the staging copy "
+                        f"(source_id={source}, expected_removed={expected_removed}, "
+                        f"actual_removed={actual_removed}, orphan_term_postings={orphan_postings})"
+                    )
                 lexical_index.index_terms(conn, source, sorted(added))
-                if lexical_index.unindex_beyond(conn, source, keep) != len(removed):
-                    raise BackupError("tool posting selection changed on the staging copy")
             else:
                 term_delta.subtract(removed)
                 term_delta.update(added)

@@ -355,8 +355,8 @@ def _read_metadata_line(
     return None, consumed
 
 
-def codex_record_path(value: object, session_id: str) -> Path | None:
-    """Accept an absolute rollout only when its own session metadata agrees with the hook."""
+def _codex_session_meta(value: object) -> tuple[Path, dict] | None:
+    """An absolute rollout and the first ``session_meta`` it holds: what Codex itself says the session is."""
     if type(value) is not str:
         return None
     path = Path(value)
@@ -378,14 +378,29 @@ def codex_record_path(value: object, session_id: str) -> Path | None:
                     continue
                 if not isinstance(row, dict):
                     continue
-                payload = row.get("payload", {})
-                if row.get("type") == "session_meta" and isinstance(payload, dict) and payload.get("id") == session_id:
-                    return path
                 if row.get("type") == "session_meta":
-                    return None
+                    payload = row.get("payload")
+                    return (path, payload) if isinstance(payload, dict) else None
     except (OSError, ValueError, AttributeError):
         pass
     return None
+
+
+def codex_record_path(value: object, session_id: str) -> Path | None:
+    """Accept an absolute rollout only when its own session metadata agrees with the hook."""
+    found = _codex_session_meta(value)
+    return found[0] if found is not None and found[1].get("id") == session_id else None
+
+
+def codex_agent_session(value: object) -> bool:
+    """Whether Codex opened a rollout's session for an agent of its own, such as the reviewer of an approval request.
+
+    Its metadata names the program a person's session came from as a word and an agent's as ``{"subagent": ...}``.
+    The rollout decides, not the hook's session id, which can be that of the conversation the agent works for.
+    """
+    found = _codex_session_meta(value)
+    source = found[1].get("source") if found is not None else None
+    return isinstance(source, dict) and "subagent" in source
 
 
 def _milliseconds(value: object) -> str | None:

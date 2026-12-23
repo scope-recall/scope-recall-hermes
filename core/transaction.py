@@ -354,6 +354,12 @@ class Transaction:
         )
         return None if loaded is None else stored_source(*loaded)
 
+    def names_source(self, ref: str) -> bool:
+        """Whether a source is stored under ``ref``, readable to this audience or not.  Nothing of it is returned: this
+        only tells an identifier that belongs to something from one that belongs to nothing."""
+        row = self._check().execute("SELECT 1 FROM source_events WHERE event_id=? LIMIT 1", (ref,)).fetchone()
+        return row is not None
+
     def _source_row(self, conn, ref: str, revision: int):
         """The visible row of one source version and, for a part of a long message, how many parts of it are readable;
         ``None`` when it is not visible."""

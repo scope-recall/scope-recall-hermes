@@ -89,7 +89,13 @@ def read_store_snapshot(database: Path) -> Iterator[sqlite3.Connection]:
     # A separate process owns the shared pager lock. Closing any other descriptor
     # for this inode in the parent would release a process-owned POSIX record lock.
     argv = [sys.executable, "-IBS", str(SCRIPT_PATH), "--read-guard", str(path)]
-    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as guard:
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as guard:
         header = guard.stdout.read(1) if guard.stdout is not None else b""
         if header not in (b"R", b"W"):
             raise sqlite3.OperationalError("database is locked or cannot be read")

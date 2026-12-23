@@ -18,8 +18,21 @@ inferred or generated text.
 from __future__ import annotations
 
 import re
+import unicodedata
 
+from ..contracts import nfkc_letters_and_digits
 from .source_qualification import bound_literal
+
+#: Horizontal whitespace strictly between adjacent CJK/Kana ideographs (formatting separator only, single line).
+_CJK_INLINE_SPACE = re.compile(
+    r"(?<=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])[ \t]+(?=[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff])"
+)
+
+
+def fold_subject_text(text: str) -> str:
+    """Apply NFKC casefolding and collapse inline spaces strictly between adjacent CJK/Kana characters."""
+    return _CJK_INLINE_SPACE.sub("", unicodedata.normalize("NFKC", text).casefold())
+
 
 #: Sentence terminators, matching ``claims.evidence_context``.
 _SENTENCE_END = re.compile(r"[。！？!?;；\n]")
@@ -63,6 +76,7 @@ DEICTIC_SUBJECTS = frozenset(
         "您",
         "你们",
         "用户",
+        "当前用户",
         "该用户",
         "这个用户",
         "助手",
@@ -100,6 +114,12 @@ def names_a_thing(subject: object) -> bool:
     if type(subject) is not str or not subject.strip():
         return False
     return not is_deictic(subject) and not _SUBORDINATOR.search(subject)
+
+
+def repeats_value(subject: object, value: object) -> bool:
+    """True when the subject is the claim's own value, letters and digits alike, so that it names nothing."""
+    named = nfkc_letters_and_digits(subject)
+    return bool(named) and named == nfkc_letters_and_digits(value)
 
 
 def is_deictic(subject: object) -> bool:
@@ -169,9 +189,11 @@ def neighbourhood_binds(subject: object, pairs) -> bool:
 __all__ = [
     "DEICTIC_SUBJECTS",
     "REFERENCE_PRONOUNS",
+    "fold_subject_text",
     "is_deictic",
     "names_a_thing",
     "neighbourhood_binds",
+    "repeats_value",
     "quote_neighbourhood",
     "subject_binding",
 ]

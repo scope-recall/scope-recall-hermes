@@ -37,7 +37,8 @@ first ([local surfaces](../../docs/install/hermes.md#local-surfaces)).
   files from Hugging Face, or the `HF_ENDPOINT` mirror, only when you run `scope-recall warmup-reranker`.
 - **Credentials**: keys for configured routes are read through Hermes's own secret source for the active profile.
   Recall processes that run outside Hermes read only the key names your runtime configuration declares, from the
-  background worker's env file or from `.env` in the store or the Hermes home. The plugin stores no keys.
+  background worker's env file, a plugin-bound explicit credential file, or the shared store's operator `.env`. The
+  plugin does not read or watch `.env` in the Hermes home and stores no keys.
 - **Background work**: short, bounded worker processes started by Hermes activity, and one recall service for the
   store that listens only on `127.0.0.1` and exits after `resident_recall_minutes` idle minutes (120 by default; set
   it to `0` on every entry of the store to turn the service off). No system service, login item or scheduled task is

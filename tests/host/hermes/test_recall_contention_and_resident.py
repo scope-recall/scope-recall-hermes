@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -531,7 +532,7 @@ def test_standalone_local_hermes_store_serves_resident_recall_outside_gateway_gi
     monkeypatch.setattr(
         local_endpoint,
         "start_detached",
-        lambda command, cwd: (started_commands.append(command), True)[1],
+        lambda command, cwd, environment: (started_commands.append(command), True)[1],
     )
     probe_provider = ScopeRecallHermesAdapter()
     probe_provider.initialize(
@@ -592,32 +593,34 @@ def test_standalone_local_hermes_store_serves_resident_recall_outside_gateway_gi
         resident_proc.wait(timeout=10)
 
 
-def test_hermes_resident_handler_reads_profile_dotenv_without_host_secret_scope(tmp_path, monkeypatch):
-    """Resident handler resolves credentials from <hermes_home>/.env without calling agent.secret_scope."""
-    from types import SimpleNamespace
+def _write_resident_receipt(home: Path, *, installation_id: str, env_file: Path) -> None:
+    from scope_recall.adapters.installation_receipt import RECEIPT_FILENAME, RECEIPT_SCHEMA, receipt_digest
 
-    from scope_recall.adapters.clients.hermes_resident import HermesResidentHandler
+    payload = {
+        "schema_version": RECEIPT_SCHEMA,
+        "installation_id": installation_id,
+        "host": "hermes",
+        "instance_root": str(home),
+        "env_file": str(env_file),
+    }
+    payload["receipt_sha256"] = receipt_digest(payload)
+    (home / RECEIPT_FILENAME).write_text(json.dumps(payload), encoding="utf-8")
 
-    hermes_home = tmp_path / "TEST-hermes-dotenv"
-    manifest, _core = install_hermes_scope_recall(
-        hermes_home,
-        agent_id="TEST-agent",
-        platform="cli",
-        user_id="local",
-        agent_workspace="hermes",
-        test_mode=False,
-    )
-    scope_id = next(iter(manifest.scope_ids))
+
+def _resident_explicit_embedding_config(
+    manifest, scope_id: str, *, credential_key: str = "SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY"
+) -> dict:
     embed_endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents"
-    config_payload = {
+    return {
         "binding": {
             "agent_id": manifest.agent_id,
             "installation_id": manifest.installation_id,
             "data_directory": str(manifest.data_directory),
             "scope_ids": sorted(manifest.scope_ids),
             "test_mode": manifest.test_mode,
+            "installation_kind": getattr(manifest, "installation_kind", "local"),
         },
-        "session_id": "TEST-resident-dotenv",
+        "session_id": "TEST-resident-credentials",
         "allowed_scope_ids": [scope_id],
         "actor_origin": "human_direct",
         "owner_id": "TEST-worker",
@@ -643,14 +646,39 @@ def test_hermes_resident_handler_reads_profile_dotenv_without_host_secret_scope(
                 "endpoint": embed_endpoint,
                 "dimensions": 3072,
                 "dialect": "gemini",
-                "credential_env": "SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY",
+                "credential_env": credential_key,
             },
         },
     }
-    (manifest.data_directory / "runtime-config.json").write_text(json.dumps(config_payload), encoding="utf-8")
-    (hermes_home / ".env").write_text(
-        "SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-from-hermes-dotenv\n", encoding="utf-8"
+
+
+def test_hermes_resident_handler_reads_explicit_credential_file_without_host_secret_scope(tmp_path, monkeypatch):
+    """A resident resolves declared keys from its verified receipt's explicit credential file, not a host scope."""
+    from types import SimpleNamespace
+
+    from scope_recall.adapters.clients.hermes_resident import HermesResidentHandler
+
+    hermes_home = tmp_path / "TEST-hermes-explicit-credentials"
+    manifest, _core = install_hermes_scope_recall(
+        hermes_home,
+        agent_id="TEST-agent",
+        platform="cli",
+        user_id="local",
+        agent_workspace="hermes",
+        test_mode=False,
     )
+    scope_id = next(iter(manifest.scope_ids))
+    credential_file = tmp_path / "TEST-hermes-explicit-credentials.env"
+    credential_file.write_text(
+        "SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-from-explicit-credential-file\n", encoding="utf-8"
+    )
+    (manifest.data_directory / "runtime-config.json").write_text(
+        json.dumps(_resident_explicit_embedding_config(manifest, scope_id)), encoding="utf-8"
+    )
+    (hermes_home / ".env").write_text(
+        "SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-from-poisoned-dotenv\n", encoding="utf-8"
+    )
+    _write_resident_receipt(hermes_home, installation_id=manifest.installation_id, env_file=credential_file)
     monkeypatch.delenv("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY", raising=False)
     monkeypatch.setitem(
         sys.modules,
@@ -663,14 +691,481 @@ def test_hermes_resident_handler_reads_profile_dotenv_without_host_secret_scope(
         handler.ensure_runtime()
         assert handler.runtime_ready
         assert handler._host_runtime._host_adapter == "hermes"
-        assert (
-            handler._host_runtime.runtime.auxiliary.query_embedding._credential_getter(
-                "SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY"
-            )
-            == "TEST-from-hermes-dotenv"
+        getter = handler._host_runtime.runtime.auxiliary.query_embedding._credential_getter
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") == "TEST-from-explicit-credential-file"
+        credential_file.write_text("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-rotated\n", encoding="utf-8")
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") == "TEST-rotated"
+        config_path = manifest.data_directory / "runtime-config.json"
+        foreign_config = _resident_explicit_embedding_config(manifest, scope_id)
+        foreign_config["binding"]["installation_id"] = "foreign-installation"
+        config_path.write_text(json.dumps(foreign_config), encoding="utf-8")
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") is None
+        config_path.write_text(json.dumps(_resident_explicit_embedding_config(manifest, scope_id)), encoding="utf-8")
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") == "TEST-rotated"
+        _write_resident_receipt(
+            hermes_home,
+            installation_id="revoked-installation",
+            env_file=credential_file,
         )
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") is None
+        credential_file.write_text("", encoding="utf-8")
+        monkeypatch.setenv("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY", "TEST-ambient")
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") is None
     finally:
         handler.close()
+
+
+def _open_observer(monkeypatch: pytest.MonkeyPatch, path: Path) -> list[str]:
+    import builtins
+    import io
+
+    opened: list[str] = []
+    target = os.path.normcase(os.path.abspath(os.fspath(path)))
+    real_open = builtins.open
+    real_io_open = io.open
+    real_os_open = os.open
+
+    def record(value: object) -> None:
+        try:
+            candidate = os.path.normcase(os.path.abspath(os.fspath(value)))
+        except TypeError:
+            return
+        if candidate == target:
+            opened.append(candidate)
+
+    def tracked_open(file, *args, **kwargs):
+        record(file)
+        return real_open(file, *args, **kwargs)
+
+    def tracked_io_open(file, *args, **kwargs):
+        record(file)
+        return real_io_open(file, *args, **kwargs)
+
+    def tracked_os_open(path, *args, **kwargs):
+        record(path)
+        return real_os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracked_open)
+    monkeypatch.setattr(io, "open", tracked_io_open)
+    monkeypatch.setattr(os, "open", tracked_os_open)
+    return opened
+
+
+def test_hermes_resident_never_opens_or_reads_profile_dotenv(tmp_path, monkeypatch):
+    """The profile .env is not a source: it is not opened read, with ambient names also present."""
+    from types import SimpleNamespace
+
+    from scope_recall.adapters.clients.hermes_resident import HermesResidentHandler
+
+    hermes_home = tmp_path / "TEST-hermes-dotenv-poison"
+    manifest, _core = install_hermes_scope_recall(
+        hermes_home,
+        agent_id="TEST-agent",
+        platform="cli",
+        user_id="local",
+        agent_workspace="hermes",
+        test_mode=False,
+    )
+    scope_id = next(iter(manifest.scope_ids))
+    (manifest.data_directory / "runtime-config.json").write_text(
+        json.dumps(_resident_explicit_embedding_config(manifest, scope_id)), encoding="utf-8"
+    )
+    poison = hermes_home / ".env"
+    poison.write_text("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-from-dotenv\n", encoding="utf-8")
+    monkeypatch.setenv("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY", "TEST-ambient")
+    monkeypatch.setitem(
+        sys.modules,
+        "agent.secret_scope",
+        SimpleNamespace(get_secret=lambda _name: (_ for _ in ()).throw(AssertionError("must not call secret_scope"))),
+    )
+    opened = _open_observer(monkeypatch, poison)
+
+    handler = HermesResidentHandler.from_home(hermes_home)
+    try:
+        handler.ensure_runtime()
+        assert handler.runtime_ready
+        getter = handler._host_runtime.runtime.auxiliary.query_embedding._credential_getter
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") is None
+        assert poison not in local_endpoint.entry_files(hermes_home)
+    finally:
+        handler.close()
+    assert opened == []
+
+
+def test_hermes_resident_rejects_credential_file_pointing_to_profile_dotenv(tmp_path, monkeypatch):
+    """Explicit receipt and autostart files must not name the profile's own .env, including via an alias."""
+    from types import SimpleNamespace
+
+    from scope_recall.adapters.clients.hermes_resident import HermesResidentHandler
+    from scope_recall.adapters.installation_receipt import RECEIPT_FILENAME
+    from scope_recall.runtime.scheduling import copy_task_name, installation_copy_id
+
+    hermes_home = tmp_path / "TEST-hermes-dotenv-file"
+    manifest, _core = install_hermes_scope_recall(
+        hermes_home,
+        agent_id="TEST-agent",
+        platform="cli",
+        user_id="local",
+        agent_workspace="hermes",
+        test_mode=False,
+    )
+    binding = manifest
+    scope_id = next(iter(manifest.scope_ids))
+    runtime_config = manifest.data_directory / "runtime-config.json"
+    runtime_config.write_text(json.dumps(_resident_explicit_embedding_config(manifest, scope_id)), encoding="utf-8")
+    poison = hermes_home / ".env"
+    poison.write_text("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-from-dotenv\n", encoding="utf-8")
+    monkeypatch.setenv("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY", "TEST-ambient")
+    monkeypatch.setitem(
+        sys.modules,
+        "agent.secret_scope",
+        SimpleNamespace(get_secret=lambda _name: (_ for _ in ()).throw(AssertionError("must not call secret_scope"))),
+    )
+    for alias in (poison, hermes_home / "sub" / ".." / ".env"):
+        _write_resident_receipt(hermes_home, installation_id=binding.installation_id, env_file=alias)
+        opened = _open_observer(monkeypatch, poison)
+        handler = HermesResidentHandler.from_home(hermes_home)
+        try:
+            handler.ensure_runtime()
+            getter = handler._host_runtime.runtime.auxiliary.query_embedding._credential_getter
+            assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") is None
+        finally:
+            handler.close()
+        assert opened == []
+
+    (hermes_home / RECEIPT_FILENAME).unlink(missing_ok=True)
+    copy_id = installation_copy_id(binding.data_directory, binding.installation_id)
+    control = {
+        "installation_id": binding.installation_id,
+        "enabled": True,
+        "copy_id": copy_id,
+        "task_name": copy_task_name(copy_id),
+        "env_file": str(poison),
+    }
+    (binding.data_directory / "runtime-autostart.json").write_text(json.dumps(control), encoding="utf-8")
+    opened = _open_observer(monkeypatch, poison)
+    handler = HermesResidentHandler.from_home(hermes_home)
+    try:
+        handler.ensure_runtime()
+        getter = handler._host_runtime.runtime.auxiliary.query_embedding._credential_getter
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") is None
+    finally:
+        handler.close()
+    assert opened == []
+
+
+def test_hermes_resident_rejects_unverified_or_foreign_credential_sources(tmp_path, monkeypatch):
+    """A receipt binding is authoritative: invalid files or foreign receipt identities do not fall back."""
+    from types import SimpleNamespace
+
+    from scope_recall.adapters.clients.hermes_resident import HermesResidentHandler
+
+    hermes_home = tmp_path / "TEST-hermes-credential-boundary"
+    manifest, _core = install_hermes_scope_recall(
+        hermes_home,
+        agent_id="TEST-agent",
+        platform="cli",
+        user_id="local",
+        agent_workspace="hermes",
+        test_mode=False,
+    )
+    scope_id = next(iter(manifest.scope_ids))
+    (manifest.data_directory / "runtime-config.json").write_text(
+        json.dumps(_resident_explicit_embedding_config(manifest, scope_id)), encoding="utf-8"
+    )
+    invalid_directory = tmp_path / "TEST-credential-is-a-directory"
+    invalid_directory.mkdir()
+    _write_resident_receipt(hermes_home, installation_id=manifest.installation_id, env_file=invalid_directory)
+    monkeypatch.setenv("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY", "TEST-ambient")
+    monkeypatch.setitem(
+        sys.modules,
+        "agent.secret_scope",
+        SimpleNamespace(get_secret=lambda _name: (_ for _ in ()).throw(AssertionError("must not call secret_scope"))),
+    )
+    handler = HermesResidentHandler.from_home(hermes_home)
+    try:
+        handler.ensure_runtime()
+        assert handler.runtime_ready
+        getter = handler._host_runtime.runtime.auxiliary.query_embedding._credential_getter
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") is None
+    finally:
+        handler.close()
+
+    valid_credential = tmp_path / "TEST-foreign.env"
+    valid_credential.write_text("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-foreign\n", encoding="utf-8")
+    _write_resident_receipt(
+        hermes_home,
+        installation_id="foreign-installation",
+        env_file=valid_credential,
+    )
+    handler = HermesResidentHandler.from_home(hermes_home)
+    try:
+        handler.ensure_runtime()
+        assert handler.runtime_ready
+        getter = handler._host_runtime.runtime.auxiliary.query_embedding._credential_getter
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") is None
+    finally:
+        handler.close()
+
+
+def test_resident_environment_does_not_inherit_other_account_credentials(tmp_path, monkeypatch):
+    """Only the resident worker's whitelist is copied; never ambient credential-prefixed variables."""
+    from scope_recall.runtime.worker_launch import resident_environment
+
+    _hermes_home, attached = _seed_shared_hermes_store(tmp_path)
+    labels = {
+        "SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY": "TEST-entry-private",
+        "SCOPE_RECALL_OTHER_ENTRY_MODEL_KEY": "TEST-other-entry",
+        "UNRELATED_HOST_SECRET": "TEST-ambient",
+    }
+    for name, value in labels.items():
+        monkeypatch.setenv(name, value)
+    environment = resident_environment()
+    assert "PATH" in environment
+    assert not (set(labels) & set(environment))
+
+
+def test_hermes_detach_starts_with_filtered_environment(tmp_path, monkeypatch):
+    """A detached Hermes resident does not inherit unrelated ambient credential keys."""
+    home = tmp_path / "TEST-hermes-detach-home"
+    home.mkdir()
+    monkeypatch.setenv("SCOPE_RECALL_OTHER_ENTRY_MODEL_KEY", "TEST-other-entry")
+    seen = []
+
+    def start_detached(command, cwd, environment=None):
+        seen.append((command, cwd, environment))
+        return True
+
+    monkeypatch.setattr(local_endpoint, "start_detached", start_detached)
+    assert resident_entry.main(["--home", str(home), "--host", "hermes", "--detach"]) == 0
+    assert len(seen) == 1
+    environment = seen[0][2]
+    assert environment is not None
+    assert "SCOPE_RECALL_OTHER_ENTRY_MODEL_KEY" not in environment
+
+
+def test_hermes_resident_shared_credentials_come_from_library_operator_not_entry_env(tmp_path, monkeypatch):
+    """A shared library resident gets the library file, never another entry's private .env or receipt."""
+    from types import SimpleNamespace
+
+    from scope_recall.adapters.clients.hermes_resident import HermesResidentHandler
+
+    hermes_home, attached = _seed_shared_hermes_store(tmp_path)
+    scope_id = next(iter(attached.scope_ids))
+    (hermes_home / "scope-recall" / "runtime-config.json").write_text(
+        json.dumps(_resident_explicit_embedding_config(attached, scope_id)), encoding="utf-8"
+    )
+    (hermes_home / ".env").write_text("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-entry-private\n", encoding="utf-8")
+    private_credential = tmp_path / "TEST-entry-private.env"
+    private_credential.write_text("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-entry-private\n", encoding="utf-8")
+    _write_resident_receipt(hermes_home, installation_id=attached.installation_id, env_file=private_credential)
+    library_env = attached.data_directory / ".env"
+    library_env.write_text("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-library-operator\n", encoding="utf-8")
+    monkeypatch.delenv("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY", raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "agent.secret_scope",
+        SimpleNamespace(get_secret=lambda _name: (_ for _ in ()).throw(AssertionError("must not call secret_scope"))),
+    )
+
+    handler = HermesResidentHandler.from_home(hermes_home)
+    try:
+        handler.ensure_runtime()
+        assert handler.runtime_ready
+        getter = handler._host_runtime.runtime.auxiliary.query_embedding._credential_getter
+        assert getter("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY") == "TEST-library-operator"
+    finally:
+        handler.close()
+
+
+def test_standalone_hermes_resident_does_not_reload_revoked_credential_file(tmp_path, monkeypatch):
+    """Authorization is checked on every read; a revoked receipt cannot keep the old credential file alive."""
+    from types import SimpleNamespace
+
+    from scope_recall.adapters.clients.hermes_resident import HermesResidentHandler
+
+    hermes_home = tmp_path / "TEST-hermes-resident-revocation"
+    binding, _core = install_hermes_scope_recall(
+        hermes_home,
+        agent_id="TEST-agent",
+        platform="cli",
+        user_id="local",
+        agent_workspace="hermes",
+        test_mode=False,
+    )
+    scope_id = next(iter(binding.scope_ids))
+    runtime_config = binding.data_directory / "runtime-config.json"
+    runtime_config.write_text(json.dumps(_resident_explicit_embedding_config(binding, scope_id)), encoding="utf-8")
+    credential_file = tmp_path / "TEST-hermes-resident.env"
+    key = "SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY"
+    credential_file.write_text(f"{key}=TEST-rotated\n", encoding="utf-8")
+    _write_resident_receipt(hermes_home, installation_id=binding.installation_id, env_file=credential_file)
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "agent.secret_scope",
+        SimpleNamespace(get_secret=lambda _name: (_ for _ in ()).throw(AssertionError("must not call secret_scope"))),
+    )
+    monkeypatch.setattr(resident_entry, "IDLE_CHECK_SECONDS", 0.05)
+    monkeypatch.setattr(resident_entry, "_package_state", lambda: "same")
+
+    original_serve = resident_entry.serve
+    served = []
+    ready = threading.Event()
+
+    def observe_serve(*args, **kwargs):
+        endpoint = original_serve(*args, **kwargs)
+        if endpoint is not None:
+            served.append(endpoint)
+            ready.set()
+        return endpoint
+
+    monkeypatch.setattr(resident_entry, "serve", observe_serve)
+    runner = threading.Thread(
+        target=resident_entry._serve_until_idle,
+        args=(hermes_home, "hermes", credential_file, 60.0),
+        kwargs={"configured": True},
+        daemon=True,
+    )
+    runner.start()
+    endpoint = None
+    try:
+        assert ready.wait(10.0)
+        endpoint = served[0]
+        warming = [caller._warming for caller in endpoint.routes.values() if caller._warming is not None]
+        assert warming, "the resident route warmed its handler"
+        for warning in warming:
+            assert warning.wait(5.0)
+        assert endpoint._credentials is None
+        _write_resident_receipt(hermes_home, installation_id="revoked-installation", env_file=credential_file)
+        opened = _open_observer(monkeypatch, credential_file)
+        endpoint._refresh_credentials()
+        assert opened == []
+        assert key not in os.environ
+        handler = HermesResidentHandler.from_home(hermes_home)
+        try:
+            handler.ensure_runtime()
+            assert handler.runtime_ready
+            getter = handler._host_runtime.runtime.auxiliary.query_embedding._credential_getter
+            assert getter(key) is None
+        finally:
+            handler.close()
+    finally:
+        if endpoint is not None:
+            endpoint.last_used = time.monotonic() - 10_000.0
+        runner.join(timeout=5.0)
+        if endpoint is not None:
+            endpoint.stop()
+
+
+def test_shared_credential_source_control_non_object_without_dotenv_is_empty(tmp_path):
+    """A non-object control file is not a control failure and without .env, no source is approved."""
+    from scope_recall.adapters.credential_sources import resident_credential_file
+
+    hermes_home, attached = _seed_shared_hermes_store(tmp_path)
+    binding = attached.to_binding()
+    (hermes_home / ".env").unlink(missing_ok=True)
+    (binding.data_directory / ".env").unlink(missing_ok=True)
+    for payload in ("[]", "null", '"text"'):
+        (binding.data_directory / "runtime-autostart.json").write_text(payload, encoding="utf-8")
+        assert resident_credential_file(binding, home=hermes_home, host="hermes") is None
+
+
+def test_hook_endpoint_rejects_profile_home_dotenv_without_calling_credentials(tmp_path):
+    """A passed profile .env is not a credential source and its loader is not run."""
+    hermes_home, _manifest = _seed_standalone_hermes_store(tmp_path)
+    poison = hermes_home / ".env"
+    poison.write_text("SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY=TEST-poison\n", encoding="utf-8")
+    called = []
+    endpoint = local_endpoint.HookEndpoint(
+        hermes_home,
+        "hermes",
+        env_file=poison,
+        credentials=lambda: called.append(True) or {},
+        library=True,
+    )
+    try:
+        assert called == []
+        assert endpoint._watched == ()
+    finally:
+        endpoint.stop()
+
+
+def test_shared_resident_credential_source_follows_control_rotation_and_revocation(tmp_path, monkeypatch):
+    """A shared library refreshes credentials from the currently approved file, not its startup path."""
+    from scope_recall.runtime.scheduling import copy_task_name, installation_copy_id
+
+    hermes_home, attached = _seed_shared_hermes_store(tmp_path)
+    scope_id = next(iter(attached.scope_ids))
+    (hermes_home / "scope-recall" / "runtime-config.json").write_text(
+        json.dumps(_resident_explicit_embedding_config(attached, scope_id)), encoding="utf-8"
+    )
+    key = "SCOPE_RECALL_TEST_RESIDENT_EMBED_KEY"
+    file_a = tmp_path / "TEST-shared-a.env"
+    file_b = tmp_path / "TEST-shared-b.env"
+    file_a.write_text(f"{key}=from-a\n", encoding="utf-8")
+    file_b.write_text(f"{key}=from-b\n", encoding="utf-8")
+    copy_id = installation_copy_id(attached.data_directory, attached.installation_id)
+
+    def write_control(env_file: Path):
+        control = {
+            "installation_id": attached.installation_id,
+            "enabled": True,
+            "copy_id": copy_id,
+            "task_name": copy_task_name(copy_id),
+            "env_file": str(env_file),
+        }
+        (attached.data_directory / "runtime-autostart.json").write_text(json.dumps(control), encoding="utf-8")
+
+    write_control(file_a)
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(resident_entry, "IDLE_CHECK_SECONDS", 0.05)
+    monkeypatch.setattr(resident_entry, "_package_state", lambda: "same")
+    original_serve = resident_entry.serve
+    served = []
+    ready = threading.Event()
+
+    def observe_serve(*args, **kwargs):
+        endpoint = original_serve(*args, **kwargs)
+        if endpoint is not None:
+            served.append(endpoint)
+            ready.set()
+        return endpoint
+
+    monkeypatch.setattr(resident_entry, "serve", observe_serve)
+    runner = threading.Thread(
+        target=resident_entry._serve_until_idle,
+        args=(hermes_home, "hermes", file_a, 60.0),
+        kwargs={"configured": True},
+        daemon=True,
+    )
+    runner.start()
+    endpoint = None
+    try:
+        assert ready.wait(10.0)
+        endpoint = served[0]
+        assert os.environ.get(key) == "from-a"
+        write_control(file_b)
+        file_a.write_text(f"{key}=from-a-later\n", encoding="utf-8")
+        opened_a = _open_observer(monkeypatch, file_a)
+        endpoint._refresh_credentials()
+        assert opened_a == []
+        assert os.environ.get(key) == "from-b"
+        file_b.write_text(f"{key}=from-b-rotated\n", encoding="utf-8")
+        endpoint._refresh_credentials()
+        assert os.environ.get(key) == "from-b-rotated"
+        poison = hermes_home / ".env"
+        poison.write_text(f"{key}=from-home\n", encoding="utf-8")
+        write_control(poison)
+        endpoint._refresh_credentials()
+        assert key not in os.environ
+    finally:
+        if endpoint is not None:
+            endpoint.last_used = time.monotonic() - 10_000.0
+        runner.join(timeout=5.0)
+        if endpoint is not None:
+            endpoint.stop()
+        os.environ.pop(key, None)
 
 
 @pytest.mark.parametrize(
@@ -775,11 +1270,14 @@ def test_prefetch_cold_starts_hermes_resident_and_waits_within_bounded_budget(
         platform="cli",
     )
     ensure_calls: list[tuple[Path, str, int]] = []
+    ensure_environments: list[dict[str, str] | None] = []
     waits: list[float] = []
     ready = {"up": False}
+    monkeypatch.setenv("SCOPE_RECALL_OTHER_ENTRY_MODEL_KEY", "TEST-other-entry")
 
-    def fake_ensure(home, host, *, minutes, env_file=None, replace=False):
+    def fake_ensure(home, host, *, minutes, env_file=None, replace=False, environment=None):
         ensure_calls.append((Path(home), host, minutes))
+        ensure_environments.append(environment)
         ready["up"] = True
         return "started"
 
@@ -819,6 +1317,8 @@ def test_prefetch_cold_starts_hermes_resident_and_waits_within_bounded_budget(
         assert isinstance(text, str)
         assert len(ensure_calls) == 1
         assert ensure_calls[0][1:] == ("hermes", 120)
+        assert ensure_environments[0] is not None
+        assert "SCOPE_RECALL_OTHER_ENTRY_MODEL_KEY" not in ensure_environments[0]
         assert len(waits) == 1 and 0.0 < waits[0] <= 2.0
     finally:
         provider.shutdown()

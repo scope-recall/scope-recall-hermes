@@ -25,7 +25,19 @@ DORMANCY_DAYS = 30
 MAX_CANDIDATE_EVIDENCE = 256
 MAX_NON_FIRST_HAND_EVIDENCE = 64
 #: The words a proposal names its own speaker with.
-SELF_SUBJECTS = frozenset({"user", "current_user", "用户", "我"})
+SELF_SUBJECTS = frozenset({"user", "current_user", "用户", "当前用户", "我", "本人", "我自己", "i", "me", "myself"})
+
+
+def normalize_subject_token(value: object) -> str:
+    """Normalize Unicode width and outer whitespace on subject strings."""
+    return unicodedata.normalize("NFKC", value).strip() if type(value) is str else ""
+
+
+def is_self_subject(value: object) -> bool:
+    """Whether ``value`` is a first-person or generic current-speaker label."""
+    return normalize_subject_token(value).casefold() in SELF_SUBJECTS
+
+
 #: Pronouns and generic role subjects that match nearly every conversation and must not be indexed alone.
 _SELF_TRIGGER_SUBJECTS = frozenset(
     {
@@ -549,7 +561,7 @@ def candidate_subject_matches(
         return False
     principal_refs = _verified_human_principal_refs(sources)
     if expected in principal_refs:
-        return proposed_subject.casefold() in SELF_SUBJECTS
+        return is_self_subject(proposed_subject)
     return proposed_subject == expected
 
 

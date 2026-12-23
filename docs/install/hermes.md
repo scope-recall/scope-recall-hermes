@@ -89,16 +89,49 @@ says so once per session, and `doctor` reports `local_session_unbound` with what
 
 ## Model credentials
 
-Model keys belong in this Hermes profile's own `.env` or in a secret source managed by Hermes. The in-process
-plugin resolves each route's `credential_env` through `agent.secret_scope.get_secret`, which honours the active
-profile. It does not read `.env` or other credential files itself. The plugin adds only the declared route keys
-to each background worker's selected environment. Workers retain the operating-system, Python, proxy and certificate
-settings described in the [installation guide](../install.md), plus plugin settings and declared route credentials;
-other ambient Hermes keys are excluded unless explicitly requested through `worker_environment_names`.
-This applies to the `launch_worker` chain; direct and manual commands use their launcher's environment. Proxy
-credentials, the CLI login location and plugin-prefixed variables retain the exceptions described in that guide.
-Missing keys pause the affected work types; later
-passes recheck missing names at most once every 60 seconds. Each missing name is logged once per process.
+Model keys belong in this Hermes profile's own `.env` or in a secret source managed by Hermes. Hermes loads those
+values for the active profile. The in-process plugin resolves each route's `credential_env` through
+`agent.secret_scope.get_secret`, using only the names the route needs. It does not read `.env` or other credential
+files itself. Hosts without that API fall back to the active process environment, so existing installations
+keep working without copying keys. An empty value returned by a secret scope is authoritative: the plugin does
+not use an ambient variable with the same name for that profile.
+
+The resident recall process runs outside the Hermes gateway and is never given the gateway's environment or its
+profile keys. It reads only an explicit plugin credential file. For a local store, bind it with the validated
+autostart control:
+
+```sh
+scope-recall autostart enable --config "<local-store>/runtime-config.json" \
+  --python "<worker-python>" --env-file "<credential-file>"
+```
+
+A verified legacy install receipt's `env_file` is also honored. For a shared library, only the store operator's
+file — the autostart control file or `<store>/.env` — is used. A Hermes home's `.env` is not a plugin credential
+source: it is not opened, watched, or accepted through a receipt, control file, or path alias. Without a bound
+explicit file, the resident keeps lexical recall and the host continues vector recall through its existing
+in-process path. When a route key is missing, its diagnostics report `credential_missing` and resume later when
+the file supplies the key. Missing keys pause the affected background work types; later passes recheck missing names at
+most once every 60 seconds. Each missing name is logged once per process.
+
+The plugin adds only the declared route keys to each background worker's selected environment. Workers retain
+the operating-system, Python, proxy and certificate settings described in the [installation guide](../install.md),
+plus plugin settings and declared route credentials; other ambient Hermes keys are excluded unless explicitly
+requested through `worker_environment_names`. This applies to the `launch_worker` chain; direct and manual
+commands use their launcher's environment. Proxy credentials, the CLI login location and plugin-prefixed
+variables retain the exceptions described in that guide.
+
+To upgrade an installation that used the earlier resident implementation, stop the old resident server after
+replacing the package, then start a new session:
+
+```text
+scope-recall resident stop --home "<hermes-home>" --host hermes
+```
+
+The next session uses the new provider without copying credentials or editing a `.env` file. If an older
+Hermes host has no secret scope and the agent cannot supply a declared key, the plugin keeps direct in-process
+recall as the fallback path instead of failing the host or guessing a value. For a shared profile, provide
+server-side keys in the shared store's operator credential file as documented in
+[shared-store.md](../shared-store.md).
 
 Hook callbacks read `plugins.hook_callback_timeout` through Hermes' public `load_config_readonly`, falling back to
 `load_config` on hosts without that function: the default is 30 seconds, zero disables the deadline, and the maximum

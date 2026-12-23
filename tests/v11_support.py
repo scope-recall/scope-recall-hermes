@@ -461,3 +461,11 @@ def slowdown(work, small, large, *, runs: int = 5) -> float:
         if collecting:
             gc.enable()
     return best[1] / best[0]
+
+
+def stance_reply(messages, denial):
+    """Answer the reading of stored fields without their source, or None for any other judge request."""
+    body = json.loads(messages[-1]["content"])
+    if "items" not in body or "sources" in body:
+        return None
+    return json.dumps({"results": [dict(id=item["id"], denial=denial) for item in body["items"]]}, ensure_ascii=False)

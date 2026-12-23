@@ -65,12 +65,41 @@ def _omit_fields(schema, fields):
     schema["required"] = [field for field in schema["required"] if field not in fields]
 
 
-def model_consolidation_schema(*, candidate_kind: str | None = None) -> dict:
+_PROMPT_SCHEMA_DROP = frozenset({"$schema", "title", "minLength", "maxLength", "maxItems", "uniqueItems"})
+
+
+def _compact_prompt_schema(node: Any, *, root: bool = False) -> Any:
+    """Strip transport/validation boilerplate while keeping structure, enums and field descriptions."""
+    if isinstance(node, list):
+        return [_compact_prompt_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    compact: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in _PROMPT_SCHEMA_DROP and not (key == "maxItems" and value == 1):
+            continue
+        if root and key == "description":
+            continue
+        compact[key] = _compact_prompt_schema(value)
+    return compact
+
+
+def prompt_consolidation_schema(*, candidate_kind: str | None = None, allowed_kinds=None) -> dict:
+    """Return a compact Draft 2020-12 schema for model prompts without altering the validation contract."""
+    schema = model_consolidation_schema(candidate_kind=candidate_kind, allowed_kinds=allowed_kinds)
+    return _compact_prompt_schema(schema, root=True)
+
+
+def model_consolidation_schema(*, candidate_kind: str | None = None, allowed_kinds=None) -> dict:
     """Expose model-owned fields; the stored contract retains code-owned metadata."""
     schema = json.loads(
         (Path(__file__).resolve().parents[1] / "contracts/consolidation_result.schema.json").read_text(encoding="utf-8")
     )
-    schema["properties"]["claim_proposals"]["items"]["properties"]["kind"]["enum"].remove("observation")
+    claim_kinds = schema["properties"]["claim_proposals"]["items"]["properties"]["kind"]
+    claim_kinds["enum"].remove("observation")
+    if allowed_kinds is not None:
+        allowed = set(allowed_kinds)
+        claim_kinds["enum"] = [kind for kind in claim_kinds["enum"] if kind in allowed]
     _omit_fields(schema, ("protocol_version", "source_refs"))
     for field in ("claim_proposals", "resume_proposals", "reference_proposals"):
         schema["required"].remove(field)
@@ -96,3 +125,9 @@ def model_consolidation_schema(*, candidate_kind: str | None = None) -> dict:
             for kind in [clause.get("if", {}).get("properties", {}).get("kind", {}).get("const")]
         ]
     return schema
+
+
+def ordinary_claim_kinds() -> tuple[str, ...]:
+    """Return the ordinary extraction kinds from the schema's own enum."""
+    schema = model_consolidation_schema()
+    return tuple(schema["properties"]["claim_proposals"]["items"]["properties"]["kind"]["enum"])

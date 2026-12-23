@@ -525,3 +525,16 @@ def test_plan_and_enable_preserve_saved_env_file_and_allow_when_omitted_and_clea
     control_after_clear = read_control(config)
     assert control_after_clear is not None and control_after_clear["env_file"] is None
     assert "env_allow" not in control_after_clear
+
+
+@pytest.mark.parametrize("payload", ["[]", "null", '"text"'])
+def test_read_control_rejects_a_non_mapping_top_level(tmp_path, payload):
+    from scope_recall.runtime.scheduling import control_path, read_control
+    from test_finite_supervisor import fixture
+
+    _core, config, _written = fixture(tmp_path)
+    path = control_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError, match="autostart_control_invalid"):
+        read_control(config)

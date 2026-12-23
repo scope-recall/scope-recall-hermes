@@ -45,6 +45,73 @@ def test_fact_review_preserves_existing_fact_and_undo_restores_pending(app, deci
     assert len(api.reviews(source="fact")["items"]) == 1
 
 
+def test_fact_review_snapshot_exposes_conditional_pending_claim(app):
+    core, ctx = app
+    api = owner(app)
+    api.set_review_policy("TEST-scope", True, expected_version=0)
+    source = capture(core, ctx, "TEST-project 未授权不改网站，只限写文案任务。")
+    proposal = draft(
+        source,
+        "不改网站",
+        kind="constraint",
+        predicate="网站修改",
+        conditions=["未授权", "写文案任务"],
+        statement_kind="proposal",
+        valid_from="2026-09-05T20:00:00+08:00",
+        valid_to="2026-09-07T20:00:00+08:00",
+    )
+    with pytest.raises(ContractError) as error:
+        accept(core, ctx, proposal)
+    assert (error.value.code, error.value.field) == ("INPUT_INVALID", "valid_from")
+    assert api.reviews(source="fact")["items"] == []
+    accept(
+        core,
+        ctx,
+        dict(
+            proposal,
+            valid_from="2026-09-05T12:00:00Z",
+            valid_to="2026-09-07T12:00:00+00:00",
+        ),
+    )
+    item = api.reviews(source="fact")["items"][0]
+    assert item["claim"] == {
+        "kind": "constraint",
+        "subject": "TEST-project",
+        "predicate": "网站修改",
+        "conditions": ["未授权", "写文案任务"],
+        "statement_kind": "proposal",
+        "valid_from": "2026-09-05T12:00:00.000000+00:00",
+        "valid_to": "2026-09-07T12:00:00.000000+00:00",
+    }
+    assert set(item["claim"]) == {
+        "kind",
+        "subject",
+        "predicate",
+        "conditions",
+        "statement_kind",
+        "valid_from",
+        "valid_to",
+    }
+
+
+def test_fact_review_snapshot_exposes_unconditional_pending_claim(app):
+    core, ctx = app
+    api = owner(app)
+    api.set_review_policy("TEST-scope", True, expected_version=0)
+    source = capture(core, ctx, "TEST-project 配色绿色。")
+    accept(core, ctx, draft(source, "绿色"))
+    item = api.reviews(source="fact")["items"][0]
+    assert item["claim"] == {
+        "kind": "decision",
+        "subject": "TEST-project",
+        "predicate": "配色",
+        "conditions": [],
+        "statement_kind": "decision",
+        "valid_from": "2026-09-01T12:00:00.000000+00:00",
+        "valid_to": None,
+    }
+
+
 def test_turning_policy_off_does_not_publish_held_facts(app):
     core, ctx = app
     api = owner(app)

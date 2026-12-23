@@ -34,6 +34,83 @@ from .recall_policy import claim_embedding_text
 
 #: ``t`` is the term, ``p`` the posting, ``e`` the source version.
 JOIN = "lexical_terms t JOIN lexical_postings p ON p.term_id=t.term_id JOIN source_events e ON e.source_id=p.source_id"
+_MAX_SQLITE_INT = (1 << 63) - 1
+
+
+def _next_unused_term_id(conn, start: int) -> int:
+    """Find the lowest positive 64-bit integer >= ``start`` unused in the dictionary and all posting tables."""
+    candidate = max(1, start)
+    while candidate <= _MAX_SQLITE_INT:
+        taken = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM lexical_terms WHERE term_id=?) "
+            "OR EXISTS(SELECT 1 FROM lexical_postings WHERE term_id=?) "
+            "OR EXISTS(SELECT 1 FROM claim_lexical_postings WHERE term_id=?) "
+            "OR EXISTS(SELECT 1 FROM claim_version_postings WHERE term_id=?)",
+            (candidate, candidate, candidate, candidate),
+        ).fetchone()[0]
+        if not taken:
+            return candidate
+        candidate += 1
+    raise ContractError("STORAGE_EXHAUSTED", "lexical_terms")
+
+
+def _allocate_low_term_ids(conn, payload: str, floor: int) -> None:
+    """Allocate unused 64-bit term IDs when ``floor`` is near ``_MAX_SQLITE_INT``."""
+    raw_missing = conn.execute(
+        "SELECT json_group_array(j.value) FROM json_each(?) j "
+        "LEFT JOIN lexical_terms t ON t.term=j.value WHERE t.term_id IS NULL",
+        (payload,),
+    ).fetchone()[0]
+    missing = json.loads(raw_missing)
+    if not missing:
+        return
+    if floor <= _MAX_SQLITE_INT - len(missing):
+        conn.execute(
+            "INSERT INTO lexical_terms(term_id,term) "
+            "SELECT ? + (CAST(j.key AS INTEGER) + 1), j.value FROM json_each(?) j",
+            (floor, raw_missing),
+        )
+        return
+    cursor = conn.execute(
+        "SELECT coalesce(max(term_id),0) FROM lexical_terms WHERE term_id < ?",
+        (_MAX_SQLITE_INT // 2,),
+    ).fetchone()[0]
+    rows = []
+    for term in missing:
+        cursor = _next_unused_term_id(conn, cursor + 1)
+        rows.append((cursor, term))
+    conn.execute(
+        "INSERT INTO lexical_terms(term_id,term) "
+        "SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)",
+        (json.dumps(rows, ensure_ascii=False),),
+    )
+
+
+def ensure_terms(conn, terms: Iterable[str]) -> tuple[str, ...]:
+    """Insert missing words into ``lexical_terms`` in O(1) SQL crossings without recycling orphan IDs."""
+    unique = tuple(dict.fromkeys(terms))
+    if not unique:
+        return ()
+    payload = json.dumps(unique, ensure_ascii=False)
+    floor = conn.execute(
+        "SELECT max("
+        "coalesce((SELECT max(term_id) FROM lexical_terms),0),"
+        "coalesce((SELECT max(term_id) FROM lexical_postings),0),"
+        "coalesce((SELECT max(term_id) FROM claim_lexical_postings),0),"
+        "coalesce((SELECT max(term_id) FROM claim_version_postings),0))"
+    ).fetchone()[0]
+    if floor <= _MAX_SQLITE_INT - len(unique):
+        conn.execute(
+            "INSERT INTO lexical_terms(term_id,term) "
+            "SELECT ? + row_number() OVER (), m.term FROM ("
+            "SELECT j.value AS term FROM json_each(?) j "
+            "LEFT JOIN lexical_terms t ON t.term=j.value WHERE t.term_id IS NULL"
+            ") m",
+            (floor, payload),
+        )
+        return unique
+    _allocate_low_term_ids(conn, payload, floor)
+    return unique
 
 
 def source_id(conn, event_id: str, source_revision: int) -> int | None:
@@ -50,11 +127,10 @@ def index_terms(conn, source: int, terms: Iterable[str]) -> int:
     Batch statements avoid per-term Python/SQLite crossings and reduce time spent
     holding the writer lease under thread contention.
     """
-    unique = tuple(dict.fromkeys(terms))
+    unique = ensure_terms(conn, terms)
     if not unique:
         return 0
     payload = json.dumps(unique, ensure_ascii=False)
-    conn.execute("INSERT OR IGNORE INTO lexical_terms(term) SELECT value FROM json_each(?)", (payload,))
     conn.execute(
         "INSERT OR IGNORE INTO lexical_postings(term_id,source_id) "
         "SELECT term_id,? FROM lexical_terms WHERE term IN (SELECT value FROM json_each(?))",
@@ -66,6 +142,21 @@ def index_terms(conn, source: int, terms: Iterable[str]) -> int:
 def terms_of(conn, source: int) -> tuple[str, ...]:
     """The terms recorded for one source version, in term order: one row, whatever the count (``index_terms``)."""
     return terms_for_sources(conn, (source,))[source]
+
+
+def postings_for_sources(conn, sources: Iterable[int]) -> dict[int, tuple[tuple[str, ...], int]]:
+    """Read resolved dictionary terms and orphan term_id posting counts per source in one statement."""
+    rows = conn.execute(
+        "SELECT j.value,(SELECT json_group_array(t.term) FROM lexical_postings p "
+        "LEFT JOIN lexical_terms t ON t.term_id=p.term_id WHERE p.source_id=j.value) FROM json_each(?) j",
+        (json.dumps(tuple(sources)),),
+    )
+    result: dict[int, tuple[tuple[str, ...], int]] = {}
+    for source, raw_terms in rows:
+        decoded = json.loads(raw_terms)
+        terms = tuple(sorted(term for term in decoded if term is not None))
+        result[source] = (terms, len(decoded) - len(terms))
+    return result
 
 
 def terms_for_sources(conn, sources: Iterable[int]) -> dict[int, tuple[str, ...]]:
@@ -168,12 +259,12 @@ def unindex_withheld(conn, scope_ids: Iterable[str], *, after_id: int, limit: in
         if not keep:
             whole.append(source)
             continue
-        existing = terms_of(conn, source)
+        existing, orphan_postings = postings_for_sources(conn, (source,))[source]
         allowed = set(keep)
         if not may_add:
             keep = tuple(term for term in existing if term in allowed)
-        if existing != keep:
-            beyond.append((source, keep, len(set(existing) - allowed)))
+        if existing != keep or orphan_postings:
+            beyond.append((source, keep, len(set(existing) - allowed) + orphan_postings))
     if dry_run:
         postings = (
             0
@@ -255,11 +346,7 @@ def _replace_claim_terms(conn, refs: tuple[str, ...], postings: list[tuple[str, 
             (json.dumps(heads),),
         )
     if postings:
-        terms = tuple(dict.fromkeys(term for _, term, _ in postings))
-        conn.execute(
-            "INSERT OR IGNORE INTO lexical_terms(term) SELECT value FROM json_each(?)",
-            (json.dumps(terms, ensure_ascii=False),),
-        )
+        ensure_terms(conn, (term for _, term, _ in postings))
         # The dictionary may have tiny pre-import statistics; JSON rows must
         # drive indexed term probes rather than a dictionary scan per posting.
         conn.execute(
@@ -306,11 +393,7 @@ def _replace_version_terms(conn, refs: tuple[str, ...], *, remove: bool) -> tupl
                 key = (ref, term)
                 postings[key] = max(postings.get(key, 0), int(term in subject))
     if postings:
-        terms = tuple(dict.fromkeys(term for _, term in postings))
-        conn.execute(
-            "INSERT OR IGNORE INTO lexical_terms(term) SELECT value FROM json_each(?)",
-            (json.dumps(terms, ensure_ascii=False),),
-        )
+        ensure_terms(conn, (term for _, term in postings))
         conn.execute(
             "INSERT INTO claim_version_postings(term_id,claim_id,subject_term) "
             "SELECT t.term_id,json_extract(p.value,'$[0]'),json_extract(p.value,'$[2]') FROM json_each(?) p "
@@ -339,7 +422,11 @@ def _claim_projection(rows) -> tuple[list, list]:
             continue
         heads.append((row[0], int(row[6]), utc_timestamp(row[7]) if row[6] else ""))
         subject = {term for term in lexical_terms(str(row[1])) if len(term) > 1}
-        for term in lexical_terms(" ".join(str(part or "") for part in row[1:4])):
+        parts = [str(part or "") for part in row[1:4]]
+        raw_conditions = json.loads(row[8]) if isinstance(row[8], str) else ()
+        if isinstance(raw_conditions, list):
+            parts.extend(item for item in raw_conditions if isinstance(item, str))
+        for term in lexical_terms(" ".join(parts)):
             postings.append((row[0], term, len(subject) if term in subject else 0))
     return postings, heads
 
@@ -355,7 +442,7 @@ _CLAIM_HEAD = (
     "AND json_extract(v.payload_json,'$.subject')=c.subject "
     "AND json_extract(v.payload_json,'$.predicate')=c.predicate "
     "AND NOT EXISTS(SELECT 1 FROM claim_versions other WHERE other.claim_id=c.claim_id AND other.revision>1) "
-    "THEN 1 ELSE 0 END,v.recorded_from "
+    "THEN 1 ELSE 0 END,v.recorded_from,json_extract(v.payload_json,'$.conditions') "
     "FROM claims c JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
 )
 

@@ -8,8 +8,10 @@ never borrows another route's scopes.
 The host declarations in `host_registry.py` specify session and turn fields, lifecycle events, application
 messages and local surfaces. The shared interpreter removes complete application envelopes before treating visible
 words as evidence. Codex rollout recovery reads visible response messages and excludes analysis, tool traffic and
-application suggestion requests. Claude Code and MiniMax Code reminders and task notices, and WorkBuddy wrappers, meta messages and
-subagent records retain their host-specific filtering.
+application suggestion requests. Hooks, recovery, replay and remote clients skip a session whose rollout metadata says
+that Codex opened it for one of its own agents, such as the reviewer of an approval request. Claude Code and MiniMax
+Code reminders and task notices, and WorkBuddy wrappers, meta messages and subagent records retain their host-specific
+filtering.
 
 ## Projects and linked worktrees
 
@@ -75,7 +77,9 @@ Capture remains synchronous in the invoking hook.
 
 Hooks and MCP services publish activity but never launch or keep a separate recall process. A Hermes adapter that
 finds no recall service listening starts one for its store, waits briefly for it, and otherwise recalls in-process.
-Worker passes do not extend idle time. The process exits after the longest enabled entry idle allowance,
+A resident receives only an explicit plugin- or operator-owned credential file; it does not inherit a Hermes
+profile's environment, and `.env` in the Hermes home is not read or watched. Worker passes do not extend idle
+time. The process exits after the longest enabled entry idle allowance,
 when all entries disable it, when its installed package is replaced, or when recall remains stuck. A missing runtime
 config starts no service; a transient unreadable config receives a second check before shutdown. The default
 allowance is 120 minutes for local Hermes installations and coding-client entries. An explicit `resident_recall_minutes: 0`
@@ -101,18 +105,43 @@ must already exist in SQLite with the same verified person and pinned local acco
 does not authorize writes. Independent installations with unresolved human identities, remote clients, unsupported
 transcripts, and clients without these hooks keep reads and ordinary capture but refuse model mutations.
 
-`propose_memory` uses the same verified request source and adds its reference to the proposal's evidence. Its text
-remains an `assistant_visible` source with a capture receipt, neither a published fact nor the owner's approval.
-Facts come from consolidation: a separately configured background model reads stored sources, and every fact it
-proposes cites a source reference, its revision and an exact quotation, all checked before acceptance. A proposal
-without the native source binding refuses instead of storing an unassociated candidate.
+An ordinary `propose_memory` call stores the assistant's text as an `assistant_visible` source and links it to the
+verified request. Its receipt acknowledges capture only. Background consolidation uses a separately configured model.
+Each proposed fact must cite a source reference, revision and exact quotation. A missing native binding stops the call
+before any candidate is stored.
+
+On a trusted local Codex entry in a shared installation, enable owner review for the scope to use `review_claim`. The
+host binds the call to the latest user message in the active turn. Supply an exact quotation from that message as
+`content`. The quotation must occur exactly once and support the full value. Omit `reason` and `evidence_refs` in this
+mode. The following call proposes a finish for an atlas.
+
+```json
+{
+  "protocol_version": "1.1",
+  "content": "The atlas finish is copper.",
+  "review_claim": {
+    "kind": "decision",
+    "subject": "atlas",
+    "predicate": "finish",
+    "value_text": "copper",
+    "conditions": [],
+    "statement_kind": "decision"
+  }
+}
+```
+
+Use UTC with a Z or +00:00 suffix for optional `valid_from` and `valid_to` timestamps. The subject, predicate, value and each condition must contain non-blank text. A new claim returns `owner_review_only` in
+`authority` and `pending` in `review_state`. It stays out of active memory until the owner approves it. A repeat
+submission of the same reviewed claim against the same evidence can return `approved` or `rejected`. Disabling review
+refuses new structured submissions. Ordinary proposals and background processing remain available. The model chooses
+whether to call the tool. The host provides no guaranteed per-turn callback for this purpose.
 
 A prompt that an application delivers into Codex's user box reaches the hooks as an ordinary user prompt, and nothing
 in that signal tells typing from automation. It is stored as the owner's direct input and carries the owner's
 authority in that session, including for a correction or deletion it asks for. The entry's `verified` principal
-attests the approved account, not who pressed the keys, and there is no delegated-input origin. Keep work between
-agents out of the user box: `handoff_write` records an external agent report (see Task handoffs), and pausing
-recording keeps a session's input out of the store ([Private mode](private-mode.md)).
+attests the approved account, not who pressed the keys. Keep work between agents out of the user box by using
+`handoff_write` to record an external agent report or delegated input (see Task handoffs). Pausing recording keeps a
+session's input out of the store ([Private mode](private-mode.md)).
 
 ## Task handoffs
 
@@ -134,6 +163,23 @@ To write a report, pass `protocol_version: "1.1"` and a `report` object:
   "evidence_refs": ["source-reference@1"],
   "session_label": "sender-conversation-label",
   "ttl_days": 7
+}
+```
+
+A `delegated_input` report is an independent agent input channel. It requires an existing visible task, valid evidence
+references, and a host-bound sending session. Its `report` contains only `task_ref`, `evidence_refs`,
+`delegated_input`, and optional `ttl_days`. Ordinary report fields, `owner_decisions`, and `session_label` cannot be
+mixed with it. The server refuses the request when no task is available. Use `handoff_write` for delegation. The server retains the sender and the report for audit. Acceptance grants no authority to publish owner facts. The host cannot identify who operated the GUI.
+
+```json
+{
+  "protocol_version": "1.1",
+  "report": {
+    "task_ref": "episode-reference",
+    "evidence_refs": ["source-reference@1"],
+    "delegated_input": "The layout check is complete. Check the narrow viewport next.",
+    "ttl_days": 7
+  }
 }
 ```
 

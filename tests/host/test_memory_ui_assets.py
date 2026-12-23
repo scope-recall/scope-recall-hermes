@@ -387,6 +387,97 @@ const assert = require('assert/strict');
     assert json.loads(completed.stdout) == {"sources": 5, "versions": True, "bilingual": True}
 
 
+def test_review_page_renders_fact_claim_quotes_details_and_bilingual_labels():
+    executable = os.environ.get("SCOPE_RECALL_TEST_NODE")
+    if not executable:
+        pytest.skip("host tier requires its declared Node helper")
+    script = (
+        DOM_HARNESS
+        + r"""
+const assert = require('assert/strict');
+(async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  const markup = '<img src=x onerror="global.executed=true"><script>global.executed=true</script>';
+  const longUrl = 'https://example.test/' + 'a'.repeat(140);
+  const rows = [
+    {source: 'fact', key: ['fact', 'claim-TEST', 1], version: 'TEST-version',
+      content: markup,
+      claim: {kind: 'constraint', subject: markup, predicate: longUrl,
+        conditions: ['TEST-condition'], statement_kind: 'proposal',
+        valid_from: '2026-09-05T12:00:00Z', valid_to: '2026-09-07T12:00:00Z'},
+      evidence: [
+        {source_ref: 'event-TEST', source_revision: 1, quote: 'TEST-quote-1 ' + markup,
+          location: 'TEST-location', start: 0, end: 10},
+        {source_ref: 'event-TEST', source_revision: 1, quote: 'TEST-quote-2',
+          location: 'TEST-location-2', start: 10, end: 20}
+      ],
+      time: 'TEST-time'},
+    {source: 'fact', key: ['fact', 'claim-TEST-2', 1], version: 'TEST-version-2',
+      content: 'unconditional',
+      claim: {kind: 'fact', subject: 'TEST-subject', predicate: 'TEST-predicate', conditions: [],
+        statement_kind: 'assertion', valid_from: null, valid_to: null},
+      evidence: [{source_ref: 'event-TEST-2', source_revision: 2, quote: 'TEST-unconditional-quote'}],
+      time: 'TEST-time-2'},
+    {source: 'fact', key: ['fact', 'claim-TEST-old', 1], version: 'TEST-version-old',
+      content: 'legacy', evidence: [{source_ref: 'event-TEST-old', source_revision: 3}],
+      time: 'TEST-time-old'}
+  ];
+  vm.runInThisContext('reviewRows = ' + JSON.stringify(rows) + '; renderReviews();');
+  const items = document.getElementById('review-items');
+  const zh = window.UI_STRINGS.zh;
+  const keys = ['reviewSubject', 'reviewPredicate', 'reviewValue', 'kind', 'reviewStatement', 'reviewConditions',
+    'reviewValidFrom', 'reviewValidTo', 'reviewEvidenceDetails', 'claim_kind_constraint',
+    'statement_kind_proposal'];
+  assert.equal(items.children.length, 3);
+  const conditional = items.children[0];
+  for (const key of keys) assert.ok(conditional.textContent.includes(zh[key]), key);
+  assert.ok(conditional.textContent.includes(markup));
+  assert.ok(conditional.textContent.includes(longUrl));
+  assert.ok(conditional.textContent.includes('TEST-condition'));
+  assert.ok(conditional.textContent.includes('2026-09-05T12:00:00Z'));
+  assert.ok(conditional.textContent.includes('2026-09-07T12:00:00Z'));
+  assert.ok(!global.executed);
+  const details = conditional.children.find(child => child.tagName === 'details');
+  assert.ok(details);
+  assert.equal(details.children[0].tagName, 'summary');
+  assert.equal(details.children[0].textContent, zh.reviewEvidenceDetails);
+  const json = details.children[1].textContent;
+  for (const part of ['"source_ref": "event-TEST"', '"source_revision": 1', '"location": "TEST-location"']) {
+    assert.ok(json.includes(part), part);
+  }
+  const quotes = conditional.children.filter(child =>
+    child.tagName === 'pre' && child.textContent.startsWith('TEST-quote-'));
+  assert.equal(quotes.length, 2);
+  const buttons = conditional.children.filter(child => child.tagName === 'button');
+  assert.deepEqual(buttons.map(button => button.textContent), [zh.reviewApprove, zh.reviewReject]);
+  const time = conditional.children.find(child => child.tagName === 'p' && child.textContent.includes('TEST-time'));
+  assert.ok(time);
+  assert.ok(conditional.children.indexOf(time) < conditional.children.indexOf(buttons[0]));
+  const plain = items.children[1];
+  assert.ok(plain.textContent.includes(zh.claim_kind_fact));
+  assert.ok(plain.textContent.includes(zh.statement_kind_assertion));
+  assert.ok(!plain.textContent.includes(zh.reviewConditions));
+  assert.ok(!plain.textContent.includes(zh.reviewValidFrom));
+  assert.ok(!plain.textContent.includes(zh.reviewValidTo));
+  assert.ok(plain.textContent.includes('TEST-unconditional-quote'));
+  const legacy = items.children[2];
+  assert.ok(!legacy.textContent.includes(zh.reviewSubject));
+  assert.equal(legacy.children.find(child => child.tagName === 'details'), undefined);
+  assert.ok(legacy.textContent.includes('"source_ref": "event-TEST-old"'));
+  vm.runInThisContext("language = 'en'; translate();");
+  const en = window.UI_STRINGS.en;
+  const switched = document.getElementById('review-items').children[0];
+  for (const key of keys) assert.ok(switched.textContent.includes(en[key]), key);
+  assert.ok(!switched.textContent.includes(zh.reviewSubject));
+  console.log(JSON.stringify({claim: true, claims: true, bilingual: true, literal: true}));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    )
+    completed = subprocess.run([executable, "-e", script, str(ASSETS)], capture_output=True, text=True, timeout=15)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == {"claim": True, "claims": True, "bilingual": True, "literal": True}
+
+
 def test_handoff_page_renders_external_text_and_reviews_cancellation():
     executable = os.environ.get("SCOPE_RECALL_TEST_NODE")
     if not executable:

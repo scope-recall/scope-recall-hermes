@@ -302,6 +302,11 @@ SUITES = {
         "tests/contract/test_settle_window_wake.py",
         "tests/contract/test_monthly_auxiliary_budget.py",
         "tests/contract/test_budget_reservations.py",
+        "tests/contract/test_support_statement_scope.py",
+        "tests/contract/test_orthogonal_scope_conditions.py",
+        "tests/contract/test_adversarial_generalization.py",
+        "tests/contract/test_answer_slips.py",
+        "tests/contract/test_instruction_allowed_kinds.py",
     ],
     "storage": [
         "tests/contract/test_storage.py",
@@ -324,6 +329,7 @@ SUITES = {
     "claims": [
         "tests/test_denial_values.py",
         "tests/contract/test_claims.py",
+        "tests/contract/test_written_dates.py",
         "tests/contract/test_candidate_conditions.py",
         "tests/contract/test_claim_embed_recovery.py",
     ],
@@ -444,6 +450,7 @@ SUITES = {
         "tests/host/codex/test_resident_recall.py",
         "tests/host/codex/test_resident_fallback.py",
         "tests/host/codex/test_capture_ledger.py",
+        "tests/host/codex/test_agent_sessions.py",
         "tests/host/codex/test_ledger_recovery_boundaries.py",
         "tests/host/codex/test_ledger_lifetime.py",
         "tests/host/codex/test_merged_host_boundaries.py",

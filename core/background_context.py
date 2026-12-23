@@ -10,25 +10,30 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import replace
 
 from ..contracts import ContractError, TrustedContext, verified_human_principal_ref
 from . import private
+from .candidate_lifecycle import SELF_SUBJECTS, is_self_subject, normalize_subject_token
 from .claims import pasted_claim_evidence, select_effective, uncertain_turn_outcome
 from .coverage import note_truncation
 from .delete_storage import canonical
 from .events import lexical_terms
 from .recall_needs import asks_to_resume
-from .recall_policy import asks_without_answering, meaningful_query_terms
+from .recall_policy import _without_closing, asked_terms, asks_without_answering, meaningful_query_terms
 from .retrieval import CandidateRef, RetrievedObject, SearchContext
 from .retrieval_hydration import replacements
 from .source_qualification import (
+    AUTHORITY_QUESTION,
     CONDITIONAL,
     RELATIVE_SCOPE,
+    UNASSERTED_CONTEXT,
     attributed_to_another,
     bound_literal,
     condition_supports_value,
     conditions_match,
+    matched_condition_span,
 )
 from .source_records import PROJECT_IDENTITY_KEY
 
@@ -90,20 +95,58 @@ def _conditions_apply(conditions, context: SearchContext) -> bool:
     return bool(recent and conditions_match(conditions, recent[-1]))
 
 
+_IMPLICIT_CONDITION_QUESTION = re.compile(r"(?:时|的时候)\s*(?:能不能|能否|可不可以|是否可以)")
+_POLAR_AUX = re.compile(
+    r"^\s*(?:is|are|am|was|were|do|does|did|can|could|should|would|will|shall|have|has|had)\b",
+    re.I,
+)
+_LEADING_COND_CONJ = re.compile(r"^\s*(?:(?:when|if|while|during|upon)\b[\s,，:：;；]*)+", re.I)
+
+
+def _is_polar_body(query: str, body: str) -> bool:
+    """Whether a rule-question remainder asks a yes/no confirmation rather than a wh-question."""
+    clause_body = _LEADING_COND_CONJ.sub("", body).lstrip(" ,，:：;；")
+    return (not _IMPLICIT_CONDITION_QUESTION.search(query)) and bool(
+        _POLAR_AUX.match(query)
+        or _POLAR_AUX.match(clause_body)
+        or re.match(r"^\s*whether\b", clause_body, flags=re.I)
+        or (not query.isascii() and AUTHORITY_QUESTION.search(body))
+    )
+
+
+def _positive_condition_question_remainder(conditions, query: str) -> str | None:
+    """Return ``query`` minus positively matched conditions when directly asking about a conditional rule."""
+    if not conditions or not isinstance(conditions, (list, tuple)) or type(query) is not str:
+        return None
+    if not asks_without_answering(query):
+        return None
+    context = " ".join(unicodedata.normalize("NFC", query).split())
+    if UNASSERTED_CONTEXT.search(context):
+        return None
+    remainder = context
+    for condition in conditions:
+        if type(condition) is not str or not condition.strip() or RELATIVE_SCOPE.search(condition):
+            return None
+        text = matched_condition_span(context, condition)
+        if not text:
+            return None
+        remainder = re.sub(re.escape(text), " ", remainder)
+    return remainder
+
+
 def _subject_visible_to_current_principal(subject: object, context: SearchContext) -> bool:
     """Fence C2 internal self-subjects to the current verified C1 speaker."""
 
     if type(subject) is not str:
         return False
-    if subject.casefold() in {"user", "current_user", "用户", "我"}:
-        # Legacy self labels have no C1 identity proof and are unsafe ambient
-        # profile entries, including for an otherwise verified current user.
+    norm = normalize_subject_token(subject)
+    folded = norm.casefold()
+    if not norm or is_self_subject(norm) or folded.startswith("unresolved-source:"):
+        # Legacy self labels and unresolved sources have no C1 identity proof.
         return False
-    if subject.startswith("unresolved-source:"):
-        return False
-    if not subject.startswith("principal:"):
+    if not folded.startswith("principal:"):
         return True
-    return subject == profile_owner(context.trusted_context)
+    return subject == norm and subject == profile_owner(context.trusted_context)
 
 
 def profile_owner(context: TrustedContext) -> str | None:
@@ -220,10 +263,11 @@ def claim_project_matches(
 def profile_subject_filter(context: TrustedContext) -> tuple[str, tuple]:
     """Filter profile subjects before ranking so another speaker cannot consume their slots."""
     project, params = claim_project_filter(context, allow_same_root=True)
-    named = "c.subject NOT GLOB 'principal:*' AND c.subject NOT GLOB 'unresolved-source:*'"
+    named = "lower(trim(c.subject)) NOT GLOB 'principal:*' AND lower(trim(c.subject)) NOT GLOB 'unresolved-source:*'"
     owner = "c.subject=? AND (c.project_id IS NULL OR c.project_id=?) AND (c.branch_id IS NULL OR c.branch_id=?)"
+    self_sql = "lower(trim(c.subject)) NOT IN (" + ",".join(f"'{s}'" for s in sorted(SELF_SUBJECTS)) + ")"
     return (
-        f"(({owner}) OR ({named} AND lower(c.subject) NOT IN ('user','current_user','用户','我') AND {project}))",
+        f"(({owner}) OR ({named} AND {self_sql} AND {project}))",
         (profile_owner(context), context.project_id, context.branch_id, *params),
     )
 
@@ -350,7 +394,7 @@ def _profile_rows(tx, context: SearchContext, gaps: list[str] | None = None, *, 
     return [*rows, *((r[0], r[1]) for r in recent_all[:window])]
 
 
-def profile_payload(obj, context: SearchContext) -> dict | None:
+def profile_payload(obj, context: SearchContext, *, allow_rule_question: bool = False) -> dict | None:
     """The payload of a hydrated claim that may stand as background, or None: it must be current, evidenced, active,
     reported or observed, about someone the current principal may see, under conditions that apply, and short."""
     if obj is None or obj.temporal_status != "current" or not obj.evidence_refs or replacements(obj):
@@ -365,7 +409,11 @@ def profile_payload(obj, context: SearchContext) -> dict | None:
         return None
     conditions = payload.get("conditions", [])
     if not _conditions_apply(conditions, context):
-        return None
+        remainder = _positive_condition_question_remainder(conditions, context.query) if allow_rule_question else None
+        if not (remainder and asked_terms(remainder)) or _is_polar_body(
+            context.query, _without_closing(remainder).strip()
+        ):
+            return None
     # Bound background payload independently, then share the final packet
     # byte budget with query evidence.  Large profiles remain explicit tools.
     if len(obj.content.encode("utf-8")) > 768:
@@ -390,7 +438,7 @@ def personal_profile_candidates(tx, context: SearchContext, reader, clock, gaps:
             continue
         candidate = CandidateRef("claim", row[0], effective.revision, "claim_lexical", rank=examined + 1)
         obj = reader.hydrate(tx, candidate, context)
-        payload = profile_payload(obj, context)
+        payload = profile_payload(obj, context, allow_rule_question=True)
         if payload is not None and payload.get("subject") == profile_owner(context.trusted_context):
             yield candidate, obj, payload
 

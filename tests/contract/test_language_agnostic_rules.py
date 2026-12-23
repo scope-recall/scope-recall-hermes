@@ -28,7 +28,7 @@ from scope_recall.core.recall_policy import (
 from scope_recall.core.retrieval import CandidateRef, RetrievedObject
 from scope_recall.core.review_policy import set_policy
 from scope_recall.core.semantic_proposals import prepare_publication, prepare_support, validate_judgement
-from v11_support import recall_request
+from v11_support import recall_request, stance_reply
 
 from tests.contract.test_claims import accept, app, capture, draft  # noqa: F401
 
@@ -75,6 +75,7 @@ def _prepared_verdicts(
     action="new",
     attribution="author",
     polarity="affirmative",
+    denial=None,
     scope="durable",
 ):
     reply = json.dumps(
@@ -88,7 +89,9 @@ def _prepared_verdicts(
             "scope": scope,
         }
     )
-    return prepare_support(_envelope(proposal), (source,), lambda messages, **kwargs: reply)
+    return prepare_support(
+        _envelope(proposal), (source,), lambda messages, **kwargs: stance_reply(messages, denial) or reply
+    )
 
 
 def _latest_version(core, ctx, ref: str):
@@ -274,7 +277,12 @@ def test_negative_normalized_claims_and_lexical_non_negations_reconcile_cleanly(
     neg_source = capture(core, ctx, "TEST 吾平素不食香菜。")
     neg_proposal = _positioned_draft(neg_source, "吾平素不食香菜", "香菜", predicate="忌口")
     neg_verdicts = _prepared_verdicts(
-        neg_proposal, neg_source, attribution="author", polarity="negative", scope="durable"
+        neg_proposal,
+        neg_source,
+        attribution="author",
+        polarity="negative",
+        denial="忌口",
+        scope="durable",
     )
     with using_support(neg_verdicts):
         neg_receipt = accept(core, ctx, neg_proposal)
@@ -288,6 +296,9 @@ def test_negative_normalized_claims_and_lexical_non_negations_reconcile_cleanly(
         roots = tx.claims.roots((f"{neg_source.ref}@{neg_source.revision}",))
     with using_support(bad_verdicts):
         assert qualify(dropped_neg, roots).state == "proposed"
+    split_verdicts = _prepared_verdicts(dropped_neg, neg_source, polarity="negative")
+    with using_support(split_verdicts):
+        assert qualify(dropped_neg, roots).reason == "negation_not_preserved"
 
     lex_source = capture(core, ctx, "TEST 我平时在无线网络下使用深色模式。")
     lex_proposal = _positioned_draft(lex_source, "我平时在无线网络下使用深色模式", "深色模式", predicate="界面模式")

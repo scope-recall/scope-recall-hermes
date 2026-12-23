@@ -208,6 +208,9 @@ def stored_content_digest(content: str) -> str:
 
 
 CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+#: Katakana runs (letters plus prolonged sound mark ``ー``, excluding middle dot ``・``)
+#: act as natural script-delimited content tokens in Japanese without a segmentation dictionary.
+_KATAKANA_RUN = re.compile(r"[\u30a1-\u30fa\u30fc]+")
 _IDENTIFIER = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*")
 _FILENAME = re.compile(r"(?<![\w-])[\w-]+(?:\.[\w-]+)+", re.UNICODE)
 #: A dotted release version with a pre-release or build suffix, after
@@ -335,6 +338,9 @@ def _lexical_terms(text: str) -> tuple[str, ...]:
         if len(run) == 1:
             terms.add(run)
         terms.update(run[i : i + 2] for i in range(len(run) - 1))
+    for run in _KATAKANA_RUN.findall(normalized):
+        if len(run) >= 2:
+            terms.add(run)
     # Pathological uninterrupted identifiers are available by source expansion,
     # but are not unbounded index keys. Normal identifiers remain exact.
     return tuple(sorted(t for t in terms if 0 < len(t) <= 240))

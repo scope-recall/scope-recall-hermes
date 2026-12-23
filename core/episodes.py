@@ -8,7 +8,21 @@ import re
 
 from ..contracts import ContractError
 from .claims import canonical_time
-from .source_qualification import AUTHORITY_QUESTION, CONDITIONAL, outside_host_paste, preserves_qualifiers
+from .evidence_support import (
+    is_nine_key_verdict,
+    polarity_preserved,
+    requires_semantic_judge,
+    resume_support_verdict,
+)
+from .source_qualification import (
+    AUTHORITY_QUESTION,
+    CONDITIONAL,
+    REPORTED_SPEECH,
+    in_fenced_or_blockquoted_text,
+    outside_host_paste,
+    preserves_qualifiers,
+    sentence_bounds,
+)
 from .source_records import source_origin as source_origin
 
 TOPIC_BREAK = re.compile(r"换个话题|另一个话题|转去|转到|接下来讨论|switch (?:topic|to)|new topic", re.I)
@@ -60,18 +74,66 @@ def _resume_text(source) -> str:
     return outside_host_paste(content) if source_origin(source) == "human_direct" else content
 
 
+def _authored_sentences(authored: str, text: str | None) -> tuple[str, ...]:
+    """Return deduplicated complete sentences containing ``text`` outside fenced or blockquoted blocks."""
+    if text is None or not text:
+        return (authored,)
+    sentences: list[str] = []
+    start = 0
+    while True:
+        at = authored.find(text, start)
+        if at < 0:
+            break
+        stop = at + len(text)
+        if not in_fenced_or_blockquoted_text(authored, text, start=at, end=stop):
+            left, right = sentence_bounds(authored, at, stop)
+            segment = authored[left:right]
+            if segment:
+                sentences.append(segment)
+        start = at + max(1, len(text))
+    return tuple(dict.fromkeys(sentences))
+
+
+_RESUME_SCOPES = frozenset({"durable", "ephemeral_turn"})
+_RESUME_VERDICT_RULES = {
+    "work_directive": (
+        None,
+        frozenset({"request", "decision", "constraint", "procedure"}),
+        frozenset({"now", "temporary"}),
+    ),
+    "decision": (
+        None,
+        frozenset({"decision", "constraint", "preference", "procedure", "assertion"}),
+        frozenset({"now", "temporary", "future"}),
+    ),
+    "verified_progress": ("affirmative", frozenset({"assertion", "decision", "procedure"}), frozenset({"now", "past"})),
+}
+_RESUME_AUTHORITY = {
+    "goal": ("work_directive", "goal_authority"),
+    "decisions": ("decision", "resume_authority"),
+    "verified_progress": ("verified_progress", "resume_authority"),
+}
+
+
+def _supported_goal_source(source, text: str, evidence_refs) -> bool:
+    if f"{source.ref}@{source.revision}" not in evidence_refs:
+        return False
+    if source_origin(source) != "human_direct" or source.capture_gaps:
+        return False
+    authored = _resume_text(source)
+    if text not in authored or not _asks_for_work(source, text):
+        return False
+    verdict = resume_support_verdict("work_directive", text, source)
+    if verdict is not None and is_nine_key_verdict(verdict):
+        return True
+    return any(WORK_REQUEST.search(sentence) for sentence in _authored_sentences(authored, text))
+
+
 def supported_work_goal(proposal, sources):
     goal = proposal["goal"]
-    return any(
-        f"{s.ref}@{s.revision}" in goal["evidence_refs"]
-        and source_origin(s) == "human_direct"
-        and not s.capture_gaps
-        and goal["text"] in (text := _resume_text(s))
-        and not UNSETTLED.search(text)
-        and not AUTHORITY_QUESTION.search(text)
-        and WORK_REQUEST.search(text)
-        for s in sources
-    )
+    text = goal["text"]
+    refs = goal["evidence_refs"]
+    return any(_supported_goal_source(source, text, refs) for source in sources)
 
 
 def source_watermark(refs) -> str:
@@ -137,30 +199,95 @@ def state_from_sources(sources, *, has_goal=False, previous="unknown") -> str:
     return "open" if state == "unknown" and has_goal else state
 
 
-def _quoted_sources(by_ref, refs, text: str, missing: str, omitted: str) -> list:
-    """The cited sources that quote ``text`` with its qualifiers: ``missing`` when none quotes it, ``omitted`` when
-    every quote drops a qualifier."""
+def _denied_by_source(slot_kind: str, text: str, candidates) -> bool:
+    """Whether every quoted source is a human message explicitly refused by its prepared semantic verdict."""
+    return bool(candidates) and all(
+        source_origin(source) == "human_direct"
+        and resume_support_verdict(slot_kind, text, source) is not None
+        and _resume_verdict_decision(slot_kind, text, source) is False
+        for source in candidates
+    )
+
+
+def _quoted_sources(
+    by_ref, refs, text: str, missing: str, omitted: str, *, authority: tuple[str, str] | None = None
+) -> list:
+    """The cited sources that quote ``text`` with its qualifiers; settled semantic refusals precede qualifier errors."""
     candidates = [by_ref[ref] for ref in refs if ref in by_ref and text in _resume_text(by_ref[ref])]
     if not candidates:
         raise ContractError("DERIVATION_INVALID", missing)
+    if authority is not None and _denied_by_source(authority[0], text, candidates):
+        raise ContractError("DERIVATION_INVALID", _resume_rejection_field(authority[0], text, candidates, authority[1]))
     candidates = [s for s in candidates if preserves_qualifiers(_resume_text(s), text)]
     if not candidates:
         raise ContractError("DERIVATION_INVALID", omitted)
     return candidates
 
 
-def _states_goal(source) -> bool:
+def _resume_verdict_decision(slot_kind: str, text: str | None, source) -> bool | None:
+    """Return True/False when a semantic judge settles the item, or None for offline fallback."""
+    verdict = resume_support_verdict(slot_kind, text, source) if text else None
+    if text is None or verdict is None:
+        return False if requires_semantic_judge() else None
+    if verdict.state != "supported" or not is_nine_key_verdict(verdict) or verdict.attribution != "author":
+        return False
+    polarity, acts, timings = _RESUME_VERDICT_RULES[slot_kind]
+    return (
+        (polarity is None or verdict.polarity == polarity)
+        and polarity_preserved(verdict, text)
+        and verdict.scope in _RESUME_SCOPES
+        and verdict.act in acts
+        and verdict.timing in timings
+    )
+
+
+def _resume_rejection_field(slot_kind: str, text: str, candidates, default_field: str) -> str:
+    """Name judge input-budget refusal explicitly when an otherwise eligible source exceeded budget."""
+    require_no_gaps = default_field != "goal_authority"
+    for source in candidates:
+        if require_no_gaps and source.capture_gaps:
+            continue
+        verdict = resume_support_verdict(slot_kind, text, source)
+        if verdict is not None and verdict.state == "unavailable_input_budget":
+            return "resume_support_input_budget"
+    return default_field
+
+
+def _is_interrogative_sentence(sentences: tuple[str, ...]) -> bool:
+    """Whether any cited authored sentence explicitly ends with question punctuation."""
+    return any(s.rstrip(" \t\r\"'“”’）)").endswith(("?", "？")) for s in sentences)
+
+
+def _states_goal(source, text: str | None = None) -> bool:
     """Whether a source can state a work goal: the person's own complete message, neither asked nor unsettled.
 
-    A consolidation proposal may only restate a user's own stated goal.  Assistant narration, tool output, quotations,
-    and hypotheses cannot create a work obligation or turn an ordinary conversation into a completed episode.
+    A consolidation proposal may only restate a user's own stated goal. Assistant narration, tool output, quotations,
+    fenced/blockquoted text, and hypotheses cannot create a work obligation or turn plain chat into a work episode.
+    When a 9-key semantic verdict is present, pragmatic intent is decided by that verdict rather than language verb
+    lists; without a judge (offline fallback), conservative structural/textual guards stay active.
     """
-    return (
-        source_origin(source) == "human_direct"
-        and source.event["capture_state"] == "complete"
-        and not AUTHORITY_QUESTION.search(text := _resume_text(source))
-        and not UNSETTLED.search(text)
-    )
+    if source_origin(source) != "human_direct" or source.event["capture_state"] != "complete":
+        return False
+    authored = _resume_text(source)
+    sentences = _authored_sentences(authored, text)
+    if not sentences or _is_interrogative_sentence(sentences):
+        return False
+    decided = _resume_verdict_decision("work_directive", text, source)
+    if decided is not None:
+        return decided
+    if UNSETTLED.search(authored) or REPORTED_SPEECH.search(authored):
+        return False
+    return not any(AUTHORITY_QUESTION.search(sentence) for sentence in sentences)
+
+
+def _asks_for_work(source, text: str) -> bool:
+    """Whether a source can make ``text`` the work goal: a goal it states that asks for something to be done.
+
+    A directive read as a denial ("hold the report for now") may stand as a next step or a decision. As the goal it
+    would replace the work the task is about with something not to be done.
+    """
+    verdict = resume_support_verdict("work_directive", text, source)
+    return _states_goal(source, text) and (verdict is None or verdict.polarity != "negative")
 
 
 def _authorizes_entry(field: str, text: str, source) -> bool:
@@ -177,23 +304,31 @@ def _authorizes_entry(field: str, text: str, source) -> bool:
     # Include local comma clause to catch trimmed negation while
     # permitting one sentence's separate finished/open clauses.
     authored = _resume_text(source)
-    clauses = [c for c in re.split(r"[，,;；。.!?！？\n]", authored) if text.rstrip("。.!") in c]
-    contexts = clauses or [authored]
-    if UNSETTLED.search(authored) or AUTHORITY_QUESTION.search(authored):
+    sentences = _authored_sentences(authored, text) if origin == "human_direct" else (authored,)
+    if not sentences:
         return False
+    if origin == "human_direct":
+        if _is_interrogative_sentence(sentences):
+            return False
+        slot_kind = "decision" if field == "decisions" else "verified_progress"
+        decided = _resume_verdict_decision(slot_kind, text, source)
+        if decided is not None:
+            return decided
+    if UNSETTLED.search(authored) or (origin == "human_direct" and REPORTED_SPEECH.search(authored)):
+        return False
+    if any(AUTHORITY_QUESTION.search(sentence) for sentence in sentences):
+        return False
+    clauses = [
+        c for sentence in sentences for c in re.split(r"[，,;；。.!?！？\n]", sentence) if text.rstrip("。.!") in c
+    ]
+    contexts = clauses or list(sentences)
     return not (field == "verified_progress" and any(UNFINISHED.search(c) or not FINISHED.search(c) for c in contexts))
 
 
-def _asks_step(source) -> bool:
+def _asks_step(source, text: str | None = None) -> bool:
     """Whether a source can ask for a next step: the person's own complete message without gaps, neither unsettled
     nor asked."""
-    return (
-        source_origin(source) == "human_direct"
-        and source.event["capture_state"] == "complete"
-        and not source.capture_gaps
-        and not UNSETTLED.search(text := _resume_text(source))
-        and not AUTHORITY_QUESTION.search(text)
-    )
+    return not source.capture_gaps and _states_goal(source, text)
 
 
 def qualify_resume(proposal, sources) -> None:
@@ -208,19 +343,38 @@ def qualify_resume(proposal, sources) -> None:
         raise ContractError("DERIVATION_INVALID", "source_watermark")
     for field in ("goal", "decisions", "verified_progress", "open_items", "blockers"):
         values = [proposal[field]] if field == "goal" else proposal[field]
+        authority = _RESUME_AUTHORITY.get(field)
         for item in values:
             candidates = _quoted_sources(
-                by_ref, item["evidence_refs"], item["text"], "resume_text_support", "resume_qualifier_omitted"
+                by_ref,
+                item["evidence_refs"],
+                item["text"],
+                "resume_text_support",
+                "resume_qualifier_omitted",
+                authority=authority,
             )
-            if field == "goal" and not any(_states_goal(source) for source in candidates):
-                raise ContractError("DERIVATION_INVALID", "goal_authority")
-            if field in {"decisions", "verified_progress"} and not [
-                source for source in candidates if _authorizes_entry(field, item["text"], source)
-            ]:
-                raise ContractError("DERIVATION_INVALID", "resume_authority")
+            if authority is None:
+                continue
+            slot_kind, default_field = authority
+            ok = (
+                any(_asks_for_work(source, item["text"]) for source in candidates)
+                if field == "goal"
+                else any(_authorizes_entry(field, item["text"], source) for source in candidates)
+            )
+            if not ok:
+                raise ContractError(
+                    "DERIVATION_INVALID", _resume_rejection_field(slot_kind, item["text"], candidates, default_field)
+                )
     step = proposal["next_step"]
     if step is not None:
-        supporting = _quoted_sources(by_ref, refs, step, "next_step_support", "next_step_qualifier_omitted")
         basis = proposal["next_step_basis"]
-        if basis in {"user_requested", "existing_plan"} and not any(_asks_step(s) for s in supporting):
-            raise ContractError("DERIVATION_INVALID", "next_step_authority")
+        step_authority = (
+            ("work_directive", "next_step_authority") if basis in {"user_requested", "existing_plan"} else None
+        )
+        supporting = _quoted_sources(
+            by_ref, refs, step, "next_step_support", "next_step_qualifier_omitted", authority=step_authority
+        )
+        if step_authority is not None and not any(_asks_step(s, step) for s in supporting):
+            raise ContractError(
+                "DERIVATION_INVALID", _resume_rejection_field("work_directive", step, supporting, "next_step_authority")
+            )

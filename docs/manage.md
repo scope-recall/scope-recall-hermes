@@ -437,3 +437,12 @@ It reuses the Hermes adapter's marker recognition and platform-ID precedence, an
 import review prompt. Historical envelopes that did not retain platform message IDs cannot distinguish a host
 prefix from a person's pasted prefix. Treat matches without IDs as review candidates and check the original
 conversation before correcting attribution. The command does not inspect any host installation's conversation files.
+
+It does not list the messages of a session that Codex opened for one of its own agents either. Their stored text does
+not say so; the first line of that session's rollout does (`"source": {"subagent": ...}`, with the session's `id`).
+List what an entry of a shared store already holds of such a session, then correct those references with
+`memory origin`:
+
+```sh
+scope-recall memory list --kind event --session ENTRY_ID:SESSION_ID --root /path/to/store --json
+```

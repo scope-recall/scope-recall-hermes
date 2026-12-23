@@ -1317,8 +1317,15 @@ def test_malformed_single_claim_verdict_is_isolated_in_batch_support(app):
             scope_id=source.scope_id,
             work_fence=fence,
         )
-    stored_values = {core.current_claim(ctx, m.ref).payload["value_text"] for m in receipt.items}
-    assert stored_values == {"Apache Kafka", "Redis"}
+    # A malformed verdict stays fail-closed even when an existing slot literal matches;
+    # the valid sibling verdict in the same batch still promotes independently.
+    assert [m.state for m in receipt.items] == ["active", "proposed"]
+    active_values = {
+        core.current_claim(ctx, m.ref).payload["value_text"]
+        for m in receipt.items
+        if core.current_claim(ctx, m.ref).state == "active"
+    }
+    assert active_values == {"Apache Kafka", "Memcached"}
 
 
 def test_decode_consolidation_completes_bare_refs_and_isolates_undeclared_refs(app):

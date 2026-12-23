@@ -56,6 +56,7 @@ from .transcript_parsers import _milliseconds as _milliseconds
 from .transcript_parsers import _stamp as _stamp
 from .transcript_parsers import antigravity_record_path as antigravity_record_path
 from .transcript_parsers import antigravity_said as antigravity_said
+from .transcript_parsers import codex_agent_session as codex_agent_session
 from .transcript_parsers import codex_openers as codex_openers
 from .transcript_parsers import codex_record_path as codex_record_path
 from .transcript_parsers import codex_said as codex_said
@@ -338,6 +339,15 @@ def host_record_path(host: str, payload: dict, session_id: str) -> Path | None:
     if format_ is not None:
         return format_[1](payload, session_id)
     return record_path(payload.get("transcript_path"), session_id)
+
+
+def agent_session(host: str, payload: dict) -> bool:
+    """Whether the host's record on this machine says that an agent, not the person, holds the session.
+
+    Only for a payload of this machine: the path a remote client's hook names is a file on the client's side.
+    """
+    profile = HOSTS.get(host)
+    return bool(profile and profile.record_format == "codex" and codex_agent_session(payload.get("transcript_path")))
 
 
 class RecordPage(list[tuple[int, Said | None]]):

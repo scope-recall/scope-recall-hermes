@@ -241,6 +241,23 @@ class QuoteAnchors:
                 return found
         return None
 
+    def holds(self, quote: str) -> bool:
+        """Whether ``quote`` occurs here in any form ``locate`` reads, however many times."""
+        if not quote or len(quote) > 4096:
+            return False
+        decoded = _json_decoded(quote) if "\\" in quote else None
+        for form in (quote, decoded) if decoded and decoded != quote else (quote,):
+            if form in self.content:
+                return True
+            for origin, (text, _) in (
+                (_normalized_origin, self._normalized),
+                (_unformatted_origin, self._unformatted),
+            ):
+                needle = origin(form)[0].strip()
+                if needle and needle in text:
+                    return True
+        return self.locate(quote) is not None
+
     def _locate_unformatted(self, quote: str) -> tuple[int, int] | None:
         """Unique fallback for Markdown bold/code wrappers and Windows path slash normalization."""
         needle, _ = _unformatted_origin(quote)

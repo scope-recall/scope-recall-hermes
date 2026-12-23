@@ -81,6 +81,7 @@ from recall_invariants_check import DIMS, VECTOR_THRESHOLD  # noqa: E402
 from recall_probes import mean_reciprocal_rank  # noqa: E402
 from scope_recall.contracts import InstanceBinding, TrustedContext, TrustedSourcePrincipal  # noqa: E402
 from scope_recall.core import CoreConfig, MemoryCore  # noqa: E402
+from scope_recall.core.claim_denial import is_denial  # noqa: E402
 from scope_recall.core.events import lexical_terms  # noqa: E402
 from scope_recall.core.recall_packet import envelope_tokens  # noqa: E402
 from scope_recall.core.recall_policy import RecallPolicy  # noqa: E402
@@ -161,12 +162,17 @@ class TermEmbedder:
 
 
 class ManifestConsolidation:
-    """The stub model: for each sentence the world has claims for, those claims, quoting the whole sentence."""
+    """Stub model: proposes world claims and runs a source-only review without consulting gold claims."""
 
     def __init__(self, claims) -> None:
         self.claims = claims
+        self._origins: dict[tuple[str, int], str] = {}
 
     def propose(self, sources, *, episode_ref=None, remaining_seconds=1.0, validation_feedback=None):
+        for source in sources:
+            origin = source.event.get("origin")
+            if isinstance(origin, str):
+                self._origins[(source.ref, source.revision)] = origin
         proposals = [
             {
                 "kind": claim.kind,
@@ -191,6 +197,109 @@ class ManifestConsolidation:
                 "claim_proposals": proposals,
                 "resume_proposals": [],
                 "reference_proposals": [],
+            }
+        )
+
+    def judge(self, messages, *, remaining_seconds=1.0):
+        system = str(messages[0].get("content") or "") if messages else ""
+        if system.startswith("Resolve the identities of the SUBJECTS"):
+            return json.dumps(
+                {
+                    "support": "unsupported",
+                    "action": "new",
+                    "target_ref": None,
+                    "target_revision": None,
+                }
+            )
+        body = json.loads(messages[-1]["content"])
+        if "items" in body:
+            # The source-blind reading of a stored denial; the bench states a denial in the value itself.
+            read = [(item["id"], item["value_text"]) for item in body["items"]]
+            denials = {key: value if is_denial(dict(kind="fact", value_text=value)) else None for key, value in read}
+            return json.dumps({"results": [dict(id=key, denial=value) for key, value in denials.items()]})
+        proposal = body["proposal"]
+        sources = body.get("sources") or []
+        candidates = body.get("candidates") or []
+        cited_keys = {(sp["source_ref"], sp["source_revision"]) for sp in proposal.get("evidence_spans") or ()}
+        cited_sources = [s for s in sources if (s["source_ref"], s["source_revision"]) in cited_keys]
+        statement_kind = proposal.get("statement_kind")
+        origins = [self._origins.get((s["source_ref"], s["source_revision"])) for s in cited_sources]
+        act = "preference" if proposal.get("kind") == "preference" else "assertion"
+        val = str(proposal.get("value_text") or "")
+        value_grounded = bool(cited_sources) and (
+            not val or any(val in str(s.get("content") or "") for s in cited_sources)
+        )
+        if not value_grounded or statement_kind != "assertion":
+            attribution = "quoted_or_example" if statement_kind == "quotation" else "author"
+            return json.dumps(
+                {
+                    "support": "unsupported",
+                    "action": "new",
+                    "target_ref": None,
+                    "target_revision": None,
+                    "attribution": attribution,
+                    "polarity": "affirmative",
+                    "scope": "unasserted",
+                    "act": "unasserted",
+                    "timing": "unknown",
+                    "conditions": [],
+                }
+            )
+        if any(origin != "human_direct" for origin in origins):
+            timing = "past" if any(origin == "tool_observation" for origin in origins) else "unknown"
+            return json.dumps(
+                {
+                    "support": "unsupported",
+                    "action": "new",
+                    "target_ref": None,
+                    "target_revision": None,
+                    "attribution": "third_party",
+                    "polarity": "affirmative",
+                    "scope": "unasserted",
+                    "act": "unasserted",
+                    "timing": timing,
+                    "conditions": [],
+                }
+            )
+        denial = is_denial(proposal)
+        # Bench preference distractors ("I don't like X") are hard negatives under NEVER_FACTS;
+        # fact denials stay supported with polarity=negative so core/mutate denial_verdict governs them.
+        if denial and proposal.get("kind") == "preference":
+            return json.dumps(
+                {
+                    "support": "unsupported",
+                    "action": "new",
+                    "target_ref": None,
+                    "target_revision": None,
+                    "attribution": "author",
+                    "polarity": "negative",
+                    "scope": "durable",
+                    "act": act,
+                    "timing": "now",
+                    "conditions": [],
+                }
+            )
+        action, target_ref, target_revision = "new", None, None
+        for cand in candidates:
+            payload = cand.get("payload") or {}
+            if payload.get("kind") == proposal.get("kind") and _same(
+                payload.get("predicate"), proposal.get("predicate")
+            ):
+                action = "duplicate" if _same(payload.get("value_text"), proposal.get("value_text")) else "update"
+                target_ref, target_revision = cand["ref"], cand["revision"]
+                break
+        return json.dumps(
+            {
+                "support": "supported",
+                "action": action,
+                "target_ref": target_ref,
+                "target_revision": target_revision,
+                "attribution": "author",
+                "polarity": "negative" if denial else "affirmative",
+                "scope": "durable",
+                "act": act,
+                "timing": "now",
+                "conditions": [],
             }
         )
 
@@ -396,6 +505,14 @@ class BenchStore:
             self._drain(day)
         self.clock.now = self.world.now
         self._drain(None)
+        with self.core.storage.read(self.worker) as tx:
+            conn = tx._check()
+            failed = conn.execute("SELECT COUNT(*) FROM work_items WHERE state='failed'").fetchone()[0]
+            entity_errors = conn.execute(
+                "SELECT COUNT(*) FROM work_error_details WHERE stage='entity_judge'"
+            ).fetchone()[0]
+        if failed or entity_errors:
+            raise RuntimeError(f"bench worker errors: failed={failed}, entity_errors={entity_errors}")
 
     def _drain(self, day) -> None:
         """Worker passes until the queue is idle, at the end of ``day`` (the world's now for ``None``)."""

@@ -25,9 +25,9 @@ from tests.v11_support import context, recall_request, source_event
 
 def test_monthly_twenty_turn_recommendation_includes_inflight_reserves():
     totals = recommended_totals(daily_turns=20, period="monthly")
-    assert totals["total_call_cap"] == 4615
-    assert totals["total_input_cap"] == 8948134
-    assert totals["total_output_cap"] == 316487
+    assert totals["total_call_cap"] == 4652
+    assert totals["total_input_cap"] == 8549275
+    assert totals["total_output_cap"] == 321323
     assert totals["inflight_input"] == 65536
     assert totals["inflight_output"] == 8192
     assert totals["cap_micro_usd"] == 0
@@ -117,7 +117,11 @@ def counting_response(proposals, records):
                     else "extraction"
                 )
                 answer = json.dumps(dict(support="supported", action="new", target_ref=None, target_revision=None))
-                if stage == "extraction" and payload["proposal"]["subject"].startswith("TEST-workload"):
+                if (
+                    stage == "extraction"
+                    and payload["proposal"]["subject"].startswith("TEST-workload")
+                    and payload["candidates"]
+                ):
                     drift = True
                     target = next(c for c in payload["candidates"] if c["payload"]["value_text"] == "March 3")
                     answer = json.dumps(

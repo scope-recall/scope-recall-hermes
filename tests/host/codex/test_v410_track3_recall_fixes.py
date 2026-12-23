@@ -330,7 +330,7 @@ def test_store_service_isolates_shared_credentials_verifies_ownership_and_replac
 
     seen_env: list[Path | None] = []
 
-    def spy_ensure(home, host, *, minutes, env_file=None, replace=False):
+    def spy_ensure(home, host, *, minutes, env_file=None, replace=False, environment=None):
         seen_env.append(env_file)
         return "started"
 
@@ -357,7 +357,15 @@ def test_store_service_isolates_shared_credentials_verifies_ownership_and_replac
     assert store_service.manage(binding) == "started"
     assert seen_env[-1] == shared_env
 
-    # Standalone local receipt validation: reject foreign installation_id, tampered digest, and link ancestors.
+
+def test_standalone_local_receipt_credentials_verify_ownership_and_links(store, tmp_path: Path) -> None:
+    """Standalone Hermes receipts must match their binding, avoid links, and may not name the profile dotenv."""
+    _root, _homes, claude_home, _capture_scope = store
+    (claude_home / "scope-recall").mkdir(parents=True, exist_ok=True)
+    (claude_home / "scope-recall" / "runtime-config.json").write_text(
+        json.dumps({"resident_recall_minutes": 60}), encoding="utf-8"
+    )
+    binding = load_shared_client(claude_home, "claude-code").to_binding()
     local_home = tmp_path / "standalone-hermes"
     local_home.mkdir()
     local_binding = replace(binding, installation_kind="local", data_directory=local_home / "scope-recall")
@@ -402,6 +410,21 @@ def test_store_service_isolates_shared_credentials_verifies_ownership_and_replac
             link_parent.rmdir()
         else:
             link_parent.unlink()
+
+    # A standalone Hermes home is not inferred from its profile .env; a receipt naming it is unused.
+    (local_home / ".env").write_text("EMBED_KEY=from-profile-dotenv\n", encoding="utf-8")
+    (local_home / RECEIPT_FILENAME).write_text(
+        json.dumps(
+            _signed_receipt(
+                local_home,
+                installation_id=local_binding.installation_id,
+                host="hermes",
+                env_file=str(local_home / ".env"),
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert store_service._resident_env_file(local_binding, local_cfg) is None
 
     # Valid signed receipt wins even if lower-priority autostart record is corrupt.
     (local_binding.data_directory / "runtime-autostart.json").write_text("{corrupt", encoding="utf-8")

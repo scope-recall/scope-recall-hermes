@@ -635,7 +635,10 @@ def apply(prepared, *, install: bool = False):
     previous = read_control(config)
     try:
         found = subprocess.run(
-            ["schtasks.exe", "/Query", "/TN", prepared["task_name"], "/XML"], capture_output=True, timeout=15
+            ["schtasks.exe", "/Query", "/TN", prepared["task_name"], "/XML"],
+            capture_output=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError("autostart_registration_failed") from exc
@@ -652,6 +655,7 @@ def apply(prepared, *, install: bool = False):
                 ["schtasks.exe", "/Create", "/TN", prepared["task_name"], "/XML", str(path), "/F"],
                 capture_output=True,
                 timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
     except (OSError, subprocess.TimeoutExpired) as exc:
         if previous is not None:
@@ -678,14 +682,22 @@ def _disable_windows(config, control: dict, *, remove: bool) -> dict:
         else ["/Change", "/TN", control["task_name"], "/DISABLE"]
     )
     try:
-        result = subprocess.run(["schtasks.exe", *args], capture_output=True, timeout=15)
+        result = subprocess.run(
+            ["schtasks.exe", *args],
+            capture_output=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError("autostart_unregister_failed") from exc
     if result.returncode:
         if remove:
             try:
                 probe = subprocess.run(
-                    ["schtasks.exe", "/Query", "/TN", control["task_name"]], capture_output=True, timeout=15
+                    ["schtasks.exe", "/Query", "/TN", control["task_name"]],
+                    capture_output=True,
+                    timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise ValueError("autostart_unregister_failed") from exc

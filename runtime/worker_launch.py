@@ -95,6 +95,16 @@ _WORKER_ENV_NAMES = (
     "NUMPY_MADVISE_HUGEPAGE",
 )
 
+#: Explicitly chosen plugin settings for a resident; no arbitrary credential prefix is inherited.
+_RESIDENT_ENV_NAMES = (
+    *_WORKER_ENV_NAMES,
+    "SCOPE_RECALL_MODEL_CACHE_DIR",
+    "SCOPE_RECALL_P18_BUDGET_CONFIG",
+    "SCOPE_RECALL_P18_BUDGET_SHA256",
+    "SCOPE_RECALL_HERMES_ATTEMPT_AUTHORIZATION",
+    "SCOPE_RECALL_HERMES_ATTEMPT_AUTHORIZATION_SHA256",
+)
+
 
 def _autostart_env_allow(config) -> set[str]:
     """Read validated explicit ``env_allow`` names from this installation's autostart control file, if present."""
@@ -158,6 +168,11 @@ def _worker_environment(
         names = {name.upper() for name in names}
     names.difference_update(WORKER_ENVIRONMENT_FORBIDDEN)
     return {name: source[name] for name in names if name in source}
+
+
+def resident_environment() -> dict[str, str]:
+    """Selected environment for a resident process, with no ambient credential-prefixed values."""
+    return {name: os.environ[name] for name in _RESIDENT_ENV_NAMES if name in os.environ}
 
 
 def is_ephemeral_worker_config(path: Path) -> bool:

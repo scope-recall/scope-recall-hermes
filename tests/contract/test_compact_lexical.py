@@ -238,3 +238,246 @@ def test_compaction_uses_the_runtime_excerpt_boundary(app, tmp_path, raw):
     assert receipt["tool_lexical"]["sources_rebuilt"] == 1
     with closing(sqlite3.connect(target)) as db:
         assert lexical_index.terms_of(db, source_id) == indexed_terms(source.event)
+
+
+def test_compaction_and_unindex_withheld_reclaim_orphan_term_id_postings(app, tmp_path, monkeypatch):
+    from scope_recall.core.backup_primitives import BackupError
+
+    core, ctx = app
+    stale = capture(core, ctx, LONG_OUTPUT, origin="tool_observation", key="TEST-orphan-stale")
+    current = capture(core, ctx, LONG_OUTPUT, origin="tool_observation", key="TEST-orphan-current")
+    path = core.storage.path
+
+    with closing(sqlite3.connect(path)) as db, db:
+        stale_id = lexical_index.source_id(db, stale.ref, stale.revision)
+        current_id = lexical_index.source_id(db, current.ref, current.revision)
+        assert stale_id is not None and current_id is not None
+        # Stale tool source has full historical body terms PLUS two orphan term_ids absent from lexical_terms.
+        lexical_index.index_terms(db, stale_id, lexical_terms(stale.event["content"]))
+        db.execute(
+            "INSERT INTO lexical_postings(term_id,source_id) VALUES (99999901,?),(99999902,?)", (stale_id, stale_id)
+        )
+        # Current tool source already has compact terms PLUS one orphan term_id.
+        db.execute("INSERT INTO lexical_postings(term_id,source_id) VALUES (99999903,?)", (current_id,))
+
+    preview = compact_store(path)
+    target = tmp_path / "orphan-compacted.sqlite3"
+    receipt = compact_store(path, output=target)
+    assert preview["tool_lexical"]["sources_rebuilt"] == 2
+    assert receipt["tool_lexical"] == preview["tool_lexical"]
+
+    with closing(sqlite3.connect(target)) as db:
+        orphans = db.execute(
+            "SELECT count(*) FROM lexical_postings p WHERE NOT EXISTS "
+            "(SELECT 1 FROM lexical_terms t WHERE t.term_id=p.term_id)"
+        ).fetchone()[0]
+        assert orphans == 0
+        assert lexical_index.terms_of(db, stale_id) == indexed_terms(stale.event)
+        assert lexical_index.terms_of(db, current_id) == indexed_terms(current.event)
+
+    # Idempotency after compaction: zero remaining work or reclaimable bytes.
+    second = compact_store(target)
+    assert second["tool_lexical"]["sources_rebuilt"] == 0
+    assert second["tool_lexical"]["postings_removed"] == 0
+    assert second["tool_lexical"]["estimated_bytes"] == 0
+
+    # Sibling unindex_withheld path also counts and deletes orphan term_id postings consistently.
+    summary = (
+        "Tool execution summary (terminal): protocolmarker="
+        + "wire " * 240
+        + "; error=visibleerr; output_preview=omitted"
+    )
+    withheld = capture(core, ctx, "TEST withheld orphan", origin="tool_observation", key="TEST-orphan-withheld")
+    with closing(sqlite3.connect(path)) as db, db:
+        wid = lexical_index.source_id(db, withheld.ref, withheld.revision)
+        assert wid is not None
+        db.execute("UPDATE source_events SET content=? WHERE source_id=?", (summary, wid))
+        lexical_index.unindex(db, (wid,))
+        lexical_index.index_terms(db, wid, ("visibleerr", "extrajunk"))
+        db.execute("INSERT INTO lexical_postings(term_id,source_id) VALUES (99999904,?)", (wid,))
+        dry = lexical_index.unindex_withheld(db, ("TEST-scope",), after_id=wid - 1, limit=10, dry_run=True)
+        applied = lexical_index.unindex_withheld(db, ("TEST-scope",), after_id=wid - 1, limit=10, dry_run=False)
+        assert dry["postings"] == applied["postings"] == 2
+        assert lexical_index.postings_for_sources(db, (wid,))[wid] == (("visibleerr",), 0)
+
+    # Diagnostic floor: staging mismatch surfaces source_id, expected/actual counts, and orphan count.
+    monkeypatch.setattr(lexical_index, "unindex_beyond", lambda *_a, **_kw: 999)
+    with (
+        closing(sqlite3.connect(path)) as db,
+        pytest.raises(
+            BackupError, match=r"tool posting selection changed on the staging copy \(source_id=.*orphan_term_postings="
+        ),
+    ):
+        compact_lexical._refresh_postings(db, apply=True)
+
+
+def test_compaction_never_recycles_max_plus_one_or_cross_source_orphan_term_ids(app, tmp_path, monkeypatch):
+    core, ctx = app
+    s1 = capture(core, ctx, LONG_OUTPUT, origin="tool_observation", key="TEST-reuse-s1")
+    h_src = capture(core, ctx, "ordinary human note without tool signals", key="TEST-reuse-human")
+    s2 = capture(core, ctx, LONG_OUTPUT, origin="tool_observation", key="TEST-reuse-s2")
+    monkeypatch.setattr(compact_lexical, "_PAGE_SIZE", 1)
+    path = core.storage.path
+
+    with closing(sqlite3.connect(path)) as db, db:
+        s1_id = lexical_index.source_id(db, s1.ref, s1.revision)
+        h_id = lexical_index.source_id(db, h_src.ref, h_src.revision)
+        s2_id = lexical_index.source_id(db, s2.ref, s2.revision)
+        assert s1_id is not None and h_id is not None and s2_id is not None
+        # Remove 'headsignal' from the dictionary completely so rebuilding s1/s2 must allocate a new term_id.
+        hs_row = db.execute("SELECT term_id FROM lexical_terms WHERE term='headsignal'").fetchone()
+        assert hs_row is not None
+        db.execute("DELETE FROM lexical_postings WHERE term_id=?", (hs_row[0],))
+        db.execute("DELETE FROM lexical_terms WHERE term_id=?", (hs_row[0],))
+        max_tid = db.execute("SELECT coalesce(max(term_id), 0) FROM lexical_terms").fetchone()[0]
+        # Place orphan term_ids at MAX+1 (same source), MAX+2 (human source), and MAX+3 (next page tool source).
+        db.execute("INSERT INTO lexical_postings(term_id,source_id) VALUES (?,?)", (max_tid + 1, s1_id))
+        db.execute("INSERT INTO lexical_postings(term_id,source_id) VALUES (?,?)", (max_tid + 2, h_id))
+        db.execute("INSERT INTO lexical_postings(term_id,source_id) VALUES (?,?)", (max_tid + 3, s2_id))
+
+    preview = compact_store(path)
+    target = tmp_path / "reuse-safe-compacted.sqlite3"
+    receipt = compact_store(path, output=target)
+    assert preview["tool_lexical"]["sources_rebuilt"] == 2
+    assert receipt["tool_lexical"] == preview["tool_lexical"]
+
+    with closing(sqlite3.connect(target)) as db:
+        assert lexical_index.terms_of(db, s1_id) == indexed_terms(s1.event)
+        assert lexical_index.terms_of(db, s2_id) == indexed_terms(s2.event)
+        assert "headsignal" not in lexical_index.terms_of(db, h_id)
+        new_hs_tid = db.execute("SELECT term_id FROM lexical_terms WHERE term='headsignal'").fetchone()[0]
+        assert new_hs_tid > max_tid + 3
+        tool_orphans = db.execute(
+            "SELECT count(*) FROM lexical_postings p WHERE p.source_id IN (?,?) "
+            "AND NOT EXISTS (SELECT 1 FROM lexical_terms t WHERE t.term_id=p.term_id)",
+            (s1_id, s2_id),
+        ).fetchone()[0]
+        assert tool_orphans == 0
+
+    again = compact_store(target)
+    assert again["tool_lexical"]["sources_rebuilt"] == 0
+    assert again["tool_lexical"]["estimated_bytes"] == 0
+
+
+def test_post_compaction_claim_writes_shared_import_and_int64_max_orphan_safety(app, tmp_path):
+    import json
+    import shutil
+
+    from scope_recall.core.evidence_support import using_support
+    from scope_recall.core.semantic_proposals import prepare_support
+    from scope_recall.maintenance.shared_import import _copy_source_postings
+    from test_claims import accept
+
+    core, ctx = app
+    human = capture(core, ctx, "ordinary human note without tool signals", key="TEST-claim-human")
+    tool = capture(core, ctx, LONG_OUTPUT, origin="tool_observation", key="TEST-claim-tool")
+    path = core.storage.path
+
+    with closing(sqlite3.connect(path)) as db, db:
+        t_id = lexical_index.source_id(db, tool.ref, tool.revision)
+        assert t_id is not None
+        lexical_index.index_terms(db, t_id, lexical_terms(tool.event["content"]))
+
+    dec_text = "TEST-palette 选用鸢尾蓝。"
+    dec_src = capture(core, ctx, dec_text, key="TEST-claim-before-compact")
+
+    with closing(sqlite3.connect(path)) as db, db:
+        h_id = lexical_index.source_id(db, human.ref, human.revision)
+        assert h_id is not None
+        max_tid = db.execute("SELECT coalesce(max(term_id), 0) FROM lexical_terms").fetchone()[0]
+        db.execute("INSERT INTO lexical_postings(term_id,source_id) VALUES (?,?)", (max_tid + 1, h_id))
+        db.execute("INSERT INTO lexical_postings(term_id,source_id) VALUES (?,?)", (max_tid + 2, t_id))
+
+    compacted_path = tmp_path / "post-claim-compacted.sqlite3"
+    assert compact_store(path, output=compacted_path)["tool_lexical"] == compact_store(path)["tool_lexical"]
+
+    # 1. Putting the compacted copy back into live service at `path` and accepting an active decision
+    # from a pre-existing source (no intervening capture/index_terms!) whose predicate ('color') is
+    # absent from lexical_terms; claim/version projection must NEVER recycle the human orphan term_id.
+    orig_backup = tmp_path / "orig.sqlite3"
+    shutil.copy2(path, orig_backup)
+    shutil.copy2(compacted_path, path)
+    prop = {
+        "kind": "decision",
+        "subject": "TEST-palette",
+        "predicate": "color",
+        "value_text": "鸢尾蓝",
+        "conditions": [],
+        "statement_kind": "assertion",
+        "valid_from": dec_src.event["occurred_at"],
+        "valid_to": None,
+        "evidence_spans": [
+            {
+                "source_ref": dec_src.ref,
+                "source_revision": dec_src.revision,
+                "quote": dec_text,
+                "start": 0,
+                "end": len(dec_text),
+            }
+        ],
+    }
+    verdicts = prepare_support(
+        {"protocol_version": "1.1", "source_refs": [f"{dec_src.ref}@{dec_src.revision}"], "claim_proposals": [prop]},
+        (dec_src,),
+        lambda *_a, **_kw: json.dumps(
+            {
+                "support": "supported",
+                "action": "new",
+                "target_ref": None,
+                "target_revision": None,
+                "attribution": "author",
+                "polarity": "affirmative",
+                "scope": "durable",
+                "act": "decision",
+                "timing": "now",
+            }
+        ),
+    )
+    with using_support(verdicts):
+        assert accept(core, ctx, prop).items[0].state == "active"
+
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        tx = Transaction(db, ctx, writable=False)
+        hits = [item.ref for item in tx.sources.search_sources("color")]
+        assert human.ref not in hits
+        assert "color" not in lexical_index.terms_of(db, h_id)
+
+    shutil.copy2(orig_backup, path)
+
+    # 2. Shared import dictionary merge must also skip orphan term_ids in destination store.
+    src_db_path = tmp_path / "import_src.sqlite3"
+    shutil.copy2(compacted_path, src_db_path)
+    with closing(sqlite3.connect(src_db_path)) as sdb, sdb:
+        lexical_index.ensure_terms(sdb, ("sharedimportbrandnew",))
+    with closing(sqlite3.connect(compacted_path)) as ddb, ddb, closing(sqlite3.connect(src_db_path)) as sdb:
+        ddb.row_factory = sqlite3.Row
+        sdb.row_factory = sqlite3.Row
+        _copy_source_postings(ddb, sdb, source_offset=100_000)
+        assert "sharedimportbrandnew" not in lexical_index.terms_of(ddb, h_id)
+        imported_tid = ddb.execute("SELECT term_id FROM lexical_terms WHERE term='sharedimportbrandnew'").fetchone()[0]
+        assert imported_tid > max_tid + 1
+
+
+def test_int64_max_orphan_term_id_compaction_and_live_capture_safety(app, tmp_path):
+    core, ctx = app
+    human = capture(core, ctx, "ordinary human note without tool signals", key="TEST-int64-human")
+    tool = capture(core, ctx, LONG_OUTPUT, origin="tool_observation", key="TEST-int64-tool")
+    path = core.storage.path
+    int64_max = (1 << 63) - 1
+    with closing(sqlite3.connect(path)) as db, db:
+        h_id = lexical_index.source_id(db, human.ref, human.revision)
+        t_id = lexical_index.source_id(db, tool.ref, tool.revision)
+        assert h_id is not None and t_id is not None
+        lexical_index.index_terms(db, t_id, lexical_terms(tool.event["content"]))
+        hs_row = db.execute("SELECT term_id FROM lexical_terms WHERE term='headsignal'").fetchone()
+        if hs_row is not None:
+            db.execute("DELETE FROM lexical_postings WHERE term_id=?", (hs_row[0],))
+            db.execute("DELETE FROM lexical_terms WHERE term_id=?", (hs_row[0],))
+        db.execute("INSERT OR IGNORE INTO lexical_postings(term_id,source_id) VALUES (?,?)", (int64_max, h_id))
+
+    max_target = tmp_path / "int64max-compacted.sqlite3"
+    max_preview = compact_store(path)
+    max_receipt = compact_store(path, output=max_target)
+    assert max_receipt["tool_lexical"] == max_preview["tool_lexical"]
+    capture(core, ctx, "freshliveword after int64max orphan", key="TEST-after-int64max")

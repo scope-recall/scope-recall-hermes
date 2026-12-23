@@ -25,6 +25,8 @@ page shows its history, and these commands read or add a version:
 ```sh
 scope-recall memory instruction-get --scope SCOPE-ID --root /path/to/store
 scope-recall memory instruction-set --scope SCOPE-ID --text "Remember decisions and constraints" --root /path/to/store
+scope-recall memory instruction-set --scope SCOPE-ID --text "Remember only decisions and constraints" --allowed-kinds decision constraint --root /path/to/store
+scope-recall memory instruction-set --scope SCOPE-ID --text "Remember decisions and constraints" --clear-allowed-kinds --root /path/to/store
 ```
 
 Instructions are limited to 2,000 characters and affect later extraction only.
@@ -36,6 +38,27 @@ An instruction may take at most half of the room the extraction rules leave:
 one of up to about 1,650 UTF-8 bytes (about 550 Chinese characters) reaches
 every request, and a request without room for a longer one omits it and records
 `scope_instruction_omitted_input_budget`.
+
+Instruction text guides the model. To restrict ordinary extraction, provide
+one or more distinct kinds with `--allowed-kinds`. The available kinds are
+`fact`, `preference`, `constraint`, `decision`, `procedure`, `intention` and
+`alias`. Observations use a separate workflow.
+
+Changing only the text preserves the current selection. Use
+`--clear-allowed-kinds` to remove it. The two options are mutually exclusive.
+`instruction-get` shows `allowed_kinds` on each version with a selection.
+Earlier versions keep their original settings.
+
+The selection narrows the model's schema and remains in force even when the
+text cannot fit in the prompt. Each proposal must meet the selection at the
+start of extraction and at write time. Automatic candidate review also
+checks the selection. A refusal appears in the work details and leaves
+other valid proposals intact.
+
+Existing memories, manual corrections, owner approvals, adoption,
+reflection and access rules are unchanged. When review is enabled, a
+permitted proposal still needs approval. Older clients can read the
+instruction text but do not enforce the selection.
 
 ```sh
 scope-recall private on --session SESSION-ID --mode full --root /path/to/store
@@ -341,6 +364,10 @@ metadata column. The migration runs in the same transaction as the other
 schema steps and does not read or rewrite a captured message. Existing sources
 keep their words and get no project root; a project rule applies to captures made
 after the upgrade. Supported older stores are brought forward on the next explicit open.
+Scope instruction whitelists need no schema change: upgrading keeps existing
+instruction text and leaves it unrestricted until the owner sets a whitelist.
+An older executable keeps the text and ignores the whitelist entries it no
+longer reads.
 
 Take a database snapshot before upgrading if you need to go back. Earlier
 executables cannot read the upgraded schema. To go back, follow the

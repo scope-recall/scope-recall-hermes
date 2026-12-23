@@ -98,6 +98,7 @@ def _refresh_enabled_cache(home: Path, target: Path, user: Path, marketplace: st
             capture_output=True,
             timeout=45,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise InstallError(instruction) from exc

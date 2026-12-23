@@ -794,6 +794,8 @@ def _decode(raw: bytes, exit_code: int) -> tuple[str | None, tuple[int, int] | N
 class CodexCliConsolidationAdapter:
     """One CLI model call per normal worker pass; no retries or model fallback."""
 
+    supports_batch_judge = True
+
     def __init__(self, route: CodexCliRouteConfig, *, ledger: SubscriptionBudgetLedger):
         self.route = route
         self.ledger = ledger

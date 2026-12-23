@@ -6,7 +6,6 @@
         "subject": "user",
         "predicate": "color",
         "value_text": "navy",
-        "conditions": [],
         "statement_kind": "assertion",
         "valid_from": "2026-09-06T12:00:00Z",
         "valid_to": null,
@@ -39,7 +38,10 @@
       "target_revision": null,
       "attribution": "author",
       "polarity": "affirmative",
-      "scope": "durable"
+      "scope": "durable",
+      "act": "preference",
+      "timing": "now",
+      "conditions": []
     }
   },
   {
@@ -49,7 +51,6 @@
         "subject": "user",
         "predicate": "color",
         "value_text": "orange",
-        "conditions": [],
         "statement_kind": "assertion",
         "valid_from": "2026-09-06T12:00:00Z",
         "valid_to": null,
@@ -82,7 +83,10 @@
       "target_revision": null,
       "attribution": "author",
       "polarity": "affirmative",
-      "scope": "durable"
+      "scope": "durable",
+      "act": "preference",
+      "timing": "now",
+      "conditions": []
     }
   },
   {
@@ -92,7 +96,6 @@
         "subject": "user",
         "predicate": "color",
         "value_text": "navy",
-        "conditions": [],
         "statement_kind": "assertion",
         "valid_from": "2026-09-06T12:00:00Z",
         "valid_to": null,
@@ -125,7 +128,237 @@
       "target_revision": null,
       "attribution": "author",
       "polarity": "affirmative",
-      "scope": "unasserted"
+      "scope": "unasserted",
+      "act": "unasserted",
+      "timing": "unknown",
+      "conditions": []
+    }
+  },
+  {
+    "input": {
+      "proposal": {
+        "kind": "preference",
+        "subject": "current_user",
+        "predicate": "report_format",
+        "value_text": "lead with conclusions without historical tables",
+        "statement_kind": "assertion",
+        "valid_from": "2026-09-06T12:00:00Z",
+        "valid_to": null,
+        "evidence_spans": [
+          {
+            "source_ref": "TEST-prompt-source",
+            "source_revision": 1,
+            "quote": "For weekly reports, always lead with conclusions without historical tables.",
+            "start": 0,
+            "end": 75
+          }
+        ]
+      },
+      "sources": [
+        {
+          "source_ref": "TEST-prompt-source",
+          "source_revision": 1,
+          "origin": "human_direct",
+          "content": "For weekly reports, always lead with conclusions without historical tables.",
+          "occurred_at": "2026-09-06T12:00:00Z",
+          "capture_gaps": []
+        }
+      ],
+      "candidates": []
+    },
+    "expected": {
+      "support": "supported",
+      "action": "new",
+      "target_ref": null,
+      "target_revision": null,
+      "attribution": "author",
+      "polarity": "affirmative",
+      "scope": "conditional",
+      "act": "preference",
+      "timing": "now",
+      "conditions": ["weekly reports"]
+    }
+  },
+  {
+    "input": {
+      "proposal": {
+        "kind": "constraint",
+        "subject": "Contractors",
+        "predicate": "access policy",
+        "value_text": "receive admin rights",
+        "statement_kind": "assertion",
+        "valid_from": null,
+        "valid_to": null,
+        "evidence_spans": [
+          {
+            "source_ref": "TEST-prompt-source",
+            "source_revision": 1,
+            "quote": "Contractors must not receive admin rights.",
+            "start": 0,
+            "end": 42
+          }
+        ]
+      },
+      "sources": [
+        {
+          "source_ref": "TEST-prompt-source",
+          "source_revision": 1,
+          "origin": "human_direct",
+          "content": "Contractors must not receive admin rights.",
+          "occurred_at": "2026-09-06T12:00:00Z",
+          "capture_gaps": []
+        }
+      ],
+      "candidates": []
+    },
+    "expected": {
+      "support": "unsupported",
+      "action": "new",
+      "target_ref": null,
+      "target_revision": null,
+      "attribution": "author",
+      "polarity": "negative",
+      "scope": "durable",
+      "act": "constraint",
+      "timing": "now",
+      "conditions": []
+    }
+  },
+  {
+    "input": {
+      "proposal": {
+        "kind": "constraint",
+        "subject": "Contractors",
+        "predicate": "must not",
+        "value_text": "receive admin rights",
+        "statement_kind": "assertion",
+        "valid_from": null,
+        "valid_to": null,
+        "evidence_spans": [
+          {
+            "source_ref": "TEST-prompt-source",
+            "source_revision": 1,
+            "quote": "Contractors must not receive admin rights.",
+            "start": 0,
+            "end": 42
+          }
+        ]
+      },
+      "sources": [
+        {
+          "source_ref": "TEST-prompt-source",
+          "source_revision": 1,
+          "origin": "human_direct",
+          "content": "Contractors must not receive admin rights.",
+          "occurred_at": "2026-09-06T12:00:00Z",
+          "capture_gaps": []
+        }
+      ],
+      "candidates": []
+    },
+    "expected": {
+      "support": "supported",
+      "action": "new",
+      "target_ref": null,
+      "target_revision": null,
+      "attribution": "author",
+      "polarity": "negative",
+      "scope": "durable",
+      "act": "constraint",
+      "timing": "now",
+      "conditions": []
+    }
+  },
+  {
+    "input": {
+      "proposal": {
+        "kind": "constraint",
+        "subject": "访客网络",
+        "predicate": "接入范围",
+        "value_text": "接入财务系统",
+        "statement_kind": "assertion",
+        "valid_from": null,
+        "valid_to": null,
+        "evidence_spans": [
+          {
+            "source_ref": "TEST-prompt-source",
+            "source_revision": 1,
+            "quote": "访客网络严禁接入财务系统。",
+            "start": 0,
+            "end": 13
+          }
+        ]
+      },
+      "sources": [
+        {
+          "source_ref": "TEST-prompt-source",
+          "source_revision": 1,
+          "origin": "human_direct",
+          "content": "访客网络严禁接入财务系统。",
+          "occurred_at": "2026-09-06T12:00:00Z",
+          "capture_gaps": []
+        }
+      ],
+      "candidates": []
+    },
+    "expected": {
+      "support": "unsupported",
+      "action": "new",
+      "target_ref": null,
+      "target_revision": null,
+      "attribution": "author",
+      "polarity": "negative",
+      "scope": "durable",
+      "act": "constraint",
+      "timing": "now",
+      "conditions": []
+    }
+  },
+  {
+    "input": {
+      "proposal": {
+        "kind": "preference",
+        "subject": "current_user",
+        "predicate": "report language",
+        "value_text": "use English",
+        "statement_kind": "assertion",
+        "valid_from": null,
+        "valid_to": null,
+        "evidence_spans": [
+          {
+            "source_ref": "TEST-prompt-source",
+            "source_revision": 1,
+            "quote": "When sending weekly reports to overseas clients, use English.",
+            "start": 0,
+            "end": 61
+          }
+        ]
+      },
+      "sources": [
+        {
+          "source_ref": "TEST-prompt-source",
+          "source_revision": 1,
+          "origin": "human_direct",
+          "content": "When sending weekly reports to overseas clients, use English.",
+          "occurred_at": "2026-09-06T12:00:00Z",
+          "capture_gaps": []
+        }
+      ],
+      "candidates": []
+    },
+    "expected": {
+      "support": "supported",
+      "action": "new",
+      "target_ref": null,
+      "target_revision": null,
+      "attribution": "author",
+      "polarity": "affirmative",
+      "scope": "conditional",
+      "act": "preference",
+      "timing": "now",
+      "conditions": [
+        "sending weekly reports to overseas clients"
+      ]
     }
   }
 ]

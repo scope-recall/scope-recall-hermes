@@ -1252,6 +1252,26 @@ def test_unresolved_preference_source_requires_an_explicit_read(tmp_path):
     }
 
 
+def test_preference_source_stays_automatic_when_no_identity_is_bound_on_either_side(tmp_path):
+    from scope_recall.runtime.rerank_models import CompositeGatekeeper
+
+    from tests.contract.test_claims import draft
+    from tests.contract.test_real_world_recall_regressions import _consolidation, _RecallCase
+
+    case = _RecallCase(tmp_path / "TEST-no-identity", CompositeGatekeeper(mode="off"))
+    writer = replace(case.context("plain-writer"), source_principal=None)
+    source = _capture(case.core, writer, "TEST-minutes", "我的会议纪要偏好是表格。")
+    proposal = draft(source, "表格", kind="preference", subject="current_user", predicate="会议纪要偏好")
+    case.core.records.accept_claim_proposals(
+        writer, _consolidation(source, proposal), scope_id=source.scope_id, remaining_seconds=10
+    )
+    request = recall_request(query="我的会议纪要偏好是什么？")
+    plain_reader = replace(case.context("plain-reader"), source_principal=None)
+    assert source.ref in {item["ref"] for item in case.core.recall_packet(plain_reader, request)["items"]}
+    verified_reader = case.context("verified-reader")
+    assert source.ref not in {item["ref"] for item in case.core.recall_packet(verified_reader, request)["items"]}
+
+
 @pytest.mark.parametrize("same_root", [False, True])
 def test_unbound_project_topic_cannot_surface_another_sessions_episode(app, same_root):
     from scope_recall.runtime.rerank_models import CompositeGatekeeper

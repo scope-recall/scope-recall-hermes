@@ -27,12 +27,13 @@ from scope_recall.core.retained_artifacts import is_link_reparse
 from scope_recall.core.storage import SQLiteStorage
 from scope_recall.runtime import worker_launch
 from scope_recall.runtime.instance import RuntimeInstance, build_runtime_instance
-from scope_recall.runtime.instance_config import RuntimeInstanceConfig
+from scope_recall.runtime.instance_config import RuntimeInstanceConfig, bindings_match
 from scope_recall.runtime.models import CredentialGetter
 from scope_recall.runtime.store_maintenance import store_upgrade_pending
-from scope_recall.runtime.worker_entry import host_process_credential_environment, load_config
+from scope_recall.runtime.worker_entry import load_config
 from scope_recall.runtime.worker_launch import EPHEMERAL_CONFIG_INFIX, RUNTIME_CONFIG_FILENAME
 
+from .credential_sources import entry_credential_getter, resident_credential_getter
 from .tool_common import local_times
 
 GAP_UNCONFIGURED = "capability_gap:trusted_runtime_unconfigured"
@@ -167,18 +168,6 @@ def _resolve_runtime_config_path(config_path: object, binding: InstanceBinding) 
     return Path(str(config_path)).expanduser(), True
 
 
-def bindings_match(expected: InstanceBinding, actual: InstanceBinding) -> bool:
-    """Compare trusted identities and their resolved storage directories without side effects."""
-    return (
-        expected.agent_id == actual.agent_id
-        and expected.installation_id == actual.installation_id
-        and expected.data_directory.resolve() == actual.data_directory.resolve()
-        and expected.scope_ids == actual.scope_ids
-        and expected.test_mode == actual.test_mode
-        and expected.installation_kind == actual.installation_kind
-    )
-
-
 def trusted_runtime_config(config_path, expected_binding):
     """Return the verified config path, parsed config, and capability gaps for the host binding.
 
@@ -299,6 +288,17 @@ class TrustedHostRuntime:
             runtime.close()
 
 
+def host_credential_environment(host: TrustedHostRuntime | None) -> dict[str, str] | None:
+    """Declared Hermes route credentials from the active profile, or ``None`` for another host."""
+    runtime = getattr(host, "_runtime", None)
+    if getattr(host, "_host_adapter", None) != "hermes" or runtime is None:
+        return None
+    auxiliary = runtime.auxiliary
+    if auxiliary is None:
+        return None
+    return {name: auxiliary.credential_getter(name) or "" for name in set(auxiliary.credential_envs.values())}
+
+
 def _host_credential_getter(
     host_adapter: str | None,
     *,
@@ -306,9 +306,15 @@ def _host_credential_getter(
     expected_binding: InstanceBinding | None = None,
     session_id: str = "",
 ) -> CredentialGetter | None:
-    """Use Hermes's active profile scope in-process; resident and shared entries resolve their own env files."""
+    """Use Hermes's active profile scope in-process; a resident uses only its explicit source."""
     if session_id.startswith("hermes-resident:") and config_path is not None:
-        return entry_credential_getter(config_path.resolve().parent.parent, config_path, dotenv_fallback=True)
+        binding = expected_binding
+        if binding is None:
+            try:
+                binding = load_config(config_path).binding
+            except (OSError, ValueError):
+                return None
+        return resident_credential_getter(binding, config_path, home=config_path.resolve().parent.parent, host="hermes")
     if host_adapter == "hermes":
         try:
             return import_module("agent.secret_scope").get_secret
@@ -321,68 +327,8 @@ def _host_credential_getter(
         and config_path.resolve().parent.name == "scope-recall"
         and config_path.resolve().parent != expected_binding.data_directory.resolve()
     ):
-        return entry_credential_getter(config_path.resolve().parent.parent, config_path, dotenv_fallback=False)
+        return entry_credential_getter(config_path.resolve().parent.parent, config_path, host=host_adapter)
     return None
-
-
-def _stat_stamp(path: Path | None) -> tuple[int, int] | None:
-    if path is None:
-        return None
-    try:
-        info = path.stat()
-    except OSError:
-        return None
-    return (info.st_mtime_ns, info.st_size)
-
-
-def _entry_env_path(home: Path, *, dotenv_fallback: bool) -> Path | None:
-    receipt_path = home / ".scope-recall-install-receipt.json"
-    if _is_regular_nonreparse_file(receipt_path):
-        try:
-            if receipt_path.stat().st_size <= 65536:
-                raw = json.loads(receipt_path.read_text(encoding="utf-8"))
-                env_raw = raw.get("env_file") if isinstance(raw, dict) else None
-                if isinstance(env_raw, str) and env_raw.strip():
-                    candidate = Path(env_raw).expanduser()
-                    if candidate.is_absolute():
-                        return candidate
-        except (OSError, ValueError, TypeError):
-            pass
-    if dotenv_fallback:
-        dotenv = home / ".env"
-        if _is_regular_nonreparse_file(dotenv):
-            return dotenv
-    return None
-
-
-def entry_credential_getter(
-    home: Path, config_path: Path | str | None, *, dotenv_fallback: bool = False
-) -> CredentialGetter:
-    """Resolve declared credentials from an entry's receipt ``env_file`` or Hermes ``.env``, then ``os.environ``."""
-    resolved_home = Path(home)
-    resolved_config = Path(str(config_path)).expanduser() if config_path is not None else None
-    lock = threading.Lock()
-    cached_stamp: tuple[Any, ...] | None = None
-    cached_values: dict[str, str] = {}
-
-    def getter(name: str) -> str | None:
-        nonlocal cached_stamp, cached_values
-        env_path = _entry_env_path(resolved_home, dotenv_fallback=dotenv_fallback)
-        if env_path is not None and resolved_config is not None:
-            stamp = (str(env_path), _stat_stamp(env_path), _stat_stamp(resolved_config))
-            with lock:
-                if stamp != cached_stamp:
-                    try:
-                        cached_values = dict(host_process_credential_environment(resolved_config, env_path))
-                    except (OSError, ValueError):
-                        cached_values = {}
-                    cached_stamp = stamp
-                found = cached_values.get(name)
-                if found:
-                    return found
-        return os.environ.get(name)
-
-    return getter
 
 
 def attach_trusted_host_runtime(
@@ -497,18 +443,11 @@ def _reap_lane(active, tail):
 
 def _worker_credential_options(host: TrustedHostRuntime) -> dict:
     """Pass only declared route credentials from the active Hermes scope through the child's environment."""
-    runtime = host._runtime
-    if host._host_adapter != "hermes" or runtime is None or runtime.auxiliary is None:
-        return {}
-    auxiliary = runtime.auxiliary
-    if not auxiliary.credential_envs:
+    environment = host_credential_environment(host)
+    if environment is None or not environment:
         return {}
     # Empty values mask another profile's inherited key when this profile has none.
-    return {
-        "environment": {
-            name: auxiliary.credential_getter(name) or "" for name in set(auxiliary.credential_envs.values())
-        }
-    }
+    return {"environment": environment}
 
 
 def launch_audience_worker(

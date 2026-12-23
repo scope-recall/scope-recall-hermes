@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import unicodedata
 from copy import deepcopy
 
 from ..contracts import Alias, ClaimProposal, ContractError, validate_payload
@@ -24,7 +23,7 @@ from .language_resources import prompt_text
 from .review_policy import PENDING, held_proposal, owner_publication, publication_qualification
 from .semantic_proposals import support_messages
 from .source_qualification import bound_literal
-from .subject_binding import quote_neighbourhood
+from .subject_binding import fold_subject_text, quote_neighbourhood
 
 _ENTITY_ROOT_ORIGINS = frozenset({"human_direct", "tool_observation", "external_document", "assistant_visible"})
 
@@ -93,7 +92,7 @@ def entity_messages(source, sources, candidates, *, names=None):
     if names is not None:
         payload["entity_names"] = [name for name in names if name != payload["subject"]]
         candidates = tuple(dict(item, payload=payload) if item["ref"] == source.ref else item for item in candidates)
-    messages = support_messages(payload, sources, candidates)
+    messages = support_messages(payload, sources, candidates, conditions=True)
     messages[0]["content"] = prompt_text("entity")
     return messages
 
@@ -103,7 +102,7 @@ def _source_text(item) -> str:
 
 
 def _fold(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).casefold()
+    return fold_subject_text(text)
 
 
 def entity_name_evidenced(source, name, *, sources=()):

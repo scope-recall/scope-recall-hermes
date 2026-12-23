@@ -13,7 +13,7 @@ from .fact_identity import normalize_fact_component
 from .subject_binding import names_a_thing
 from .work_storage import _lease_remaining
 
-_FIRST_PERSON_LABELS = SELF_SUBJECTS | frozenset({"i", "me", "my", "mine", "myself"})
+_FIRST_PERSON_LABELS = SELF_SUBJECTS | frozenset({"my", "mine"})
 _QUANTIFIED_NOUN_PHRASE = re.compile(
     r"^(?:同一个|同一批|同一份|同一套|同一条|同一处|同一种|同一台|"
     r"(?:两|几|多|每|各|某|任一|任何)(?:个|批|份|套|条|处|台|种|类|次|轮|步|项)\s*|"

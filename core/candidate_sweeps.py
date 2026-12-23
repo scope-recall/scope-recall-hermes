@@ -22,6 +22,7 @@ from .candidate_tables import (
     EFFECTIVE_ORIGIN_SQL,
     HEAD_COLUMNS,
     HEAD_JOINS,
+    auto_evaluable_sql,
     eligible_candidate_sql,
     is_live_head,
     parse_refs,
@@ -405,7 +406,7 @@ class CandidateSweeps(CandidateIntake):
                 WHERE l.processing_state IN ('pending_evaluation','waiting_evidence')
                   AND l.reason<>'authority_revoked' AND {context} {only}
                   AND c.current_revision=l.candidate_revision AND c.read_blocked=0 AND c.suppressed=0
-                  AND v.state IN ('proposed','disputed')
+                  AND {auto_evaluable_sql("v.")}
                   AND EXISTS(SELECT 1 FROM candidate_evidence ev
                       WHERE ev.candidate_ref=l.candidate_ref AND ev.candidate_revision=l.candidate_revision)
                 ORDER BY l.last_evidence_at,l.candidate_ref,l.candidate_revision""",
@@ -629,7 +630,7 @@ class CandidateSweeps(CandidateIntake):
                 WHERE l.processing_state IN ('pending_evaluation','waiting_evidence') AND {touched}
                   AND l.reason<>'authority_revoked' AND {context}
                   AND c.current_revision=l.candidate_revision AND c.read_blocked=0 AND c.suppressed=0
-                  AND v.state IN ('proposed','disputed')
+                  AND {auto_evaluable_sql("v.")}
                   AND NOT EXISTS(SELECT 1 FROM candidate_evaluations e WHERE e.evaluation_id=(
                           SELECT max(q.evaluation_id) FROM candidate_evaluations q
                           WHERE q.candidate_ref=l.candidate_ref AND q.candidate_revision=l.candidate_revision)
@@ -699,7 +700,7 @@ class CandidateSweeps(CandidateIntake):
                 FROM candidate_lifecycle l {HEAD_JOINS}
                 WHERE l.processing_state='pending_evaluation' AND l.updated_at<? AND l.reason='new_evidence'
                   AND c.current_revision=l.candidate_revision AND c.read_blocked=0 AND c.suppressed=0
-                  AND v.state IN ('proposed','disputed')
+                  AND {auto_evaluable_sql("v.")}
                   AND NOT EXISTS(SELECT 1 FROM candidate_evaluations e WHERE e.candidate_ref=l.candidate_ref
                       AND e.candidate_revision=l.candidate_revision AND e.state='queued')
                 GROUP BY l.scope_id,l.project_id,l.branch_id""",

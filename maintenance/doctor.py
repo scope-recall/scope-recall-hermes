@@ -258,6 +258,7 @@ def probe_python_package(python: Path) -> dict[str, Any]:
             errors="replace",
             timeout=30,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         found = json.loads(result.stdout) if result.returncode == 0 and len(result.stdout) <= 65536 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -1076,7 +1077,10 @@ def _check_autostart(report: DoctorReport, binding, data_directory: Path) -> flo
             report.autostart_status = "unsupported_platform"
         else:
             query = subprocess.run(
-                ["schtasks.exe", "/Query", "/TN", control["task_name"], "/XML"], capture_output=True, timeout=15
+                ["schtasks.exe", "/Query", "/TN", control["task_name"], "/XML"],
+                capture_output=True,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             report.autostart_status = "registered" if query.returncode == 0 else "registration_missing"
             if query.returncode:

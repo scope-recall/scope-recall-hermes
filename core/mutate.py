@@ -23,7 +23,7 @@ from ..contracts import (
 from .adoption_order import recorded_key
 from .adoption_storage import adoption_qualification
 from .aliases import validate_alias_source, validate_alias_target
-from .candidate_lifecycle import SELF_SUBJECTS
+from .candidate_lifecycle import is_self_subject
 from .claim_management import health_apply_facts as health_apply_facts
 from .claim_management import health_fact_pair as health_fact_pair
 from .claim_management import health_observation_dependencies as health_observation_dependencies
@@ -45,6 +45,7 @@ from .claims import (
     accepts_turn_outcome,
     bind_claim_subject,
     canonical_time,
+    canonicalize_verdict_conditions,
     claim_slot,
     dated_after,
     effective_origin,
@@ -63,7 +64,14 @@ from .confirmation import CONFIRMED_REASON, confirmation_targets, is_confirmatio
 from .corroboration import CORROBORATED_REASON, corroboration_promotes
 from .evidence_question import assistant_reply
 from .evidence_quote import resolve_evidence_quotes, same_evidence
-from .evidence_support import positioned, support_verdict
+from .evidence_support import (
+    SupportVerdict,
+    has_active_support,
+    is_nine_key_verdict,
+    positioned,
+    requires_semantic_judge,
+    support_for_contents,
+)
 from .fact_identity import FACT_REPLACEMENT, functional_predicate, member_predicate, normalize_fact_component
 from .fact_temporal_semantics import date_value
 from .model_revision_storage import ModelRevisionReceipts
@@ -464,7 +472,7 @@ def denial_verdict(proposal, held, roots, versions=()) -> tuple[str | None, bool
     if held is not None and not denies_held:
         return DENIAL_REASON, False
     subject = proposal["subject"]
-    owned = proposal["kind"] == "preference" or subject == human_owner(roots) or subject.casefold() in SELF_SUBJECTS
+    owned = proposal["kind"] == "preference" or subject == human_owner(roots) or is_self_subject(subject)
     if owned and not denial.contrast:
         return None, False
     return NOT_A_VALUE_REASON, denies_held
@@ -503,31 +511,77 @@ def _merge_target(tx, proposal: ClaimProposal, verdict, scope_id, now) -> ClaimP
     return target["payload"]
 
 
+def _cited_support_verdict(tx, proposal: ClaimProposal, roots) -> SupportVerdict | None:
+    """Match the prepared receipt across all cited spans, failing closed if an active scope lacks a match."""
+    contents = {(root.ref, root.revision): root.content for root in roots}
+    for span in proposal["evidence_spans"]:
+        key = (span["source_ref"], span["source_revision"])
+        if key not in contents:
+            source = tx.source(*key)
+            if source is not None:
+                contents[key] = source.event["content"]
+    verdict = support_for_contents(proposal, contents)
+    if verdict is None and has_active_support():
+        return SupportVerdict("", "unavailable", judge_attempted=True)
+    return verdict
+
+
+def _reconciled_statement_kind(
+    proposal: ClaimProposal, qualification: Qualification, verdict: SupportVerdict | None
+) -> ClaimProposal:
+    """Normalize an extractor ``unknown`` statement_kind once a 9-key verdict qualifies it active."""
+    if (
+        proposal["statement_kind"] == "unknown"
+        and qualification.state == "active"
+        and is_nine_key_verdict(verdict)
+        and verdict is not None
+        and verdict.act != "unasserted"
+    ):
+        resolved = "decision" if (proposal["kind"] == "decision" and verdict.act == "decision") else "assertion"
+        return cast(ClaimProposal, dict(proposal, statement_kind=resolved))
+    return proposal
+
+
 def _qualify_incoming(
     tx, proposal: ClaimProposal, roots, scope_id, now, subject_already_bound
 ) -> tuple[ClaimProposal, Qualification, bool]:
     """Bind source identity, classify support and revalidate any prepared slot decision."""
     if adoption_qualification(tx, proposal):
         return proposal, Qualification("active", "direct_report", "owner_adopted_assistant_proposal"), False
-    verdict = support_verdict(proposal, roots) if positioned(proposal) else None
-    target = _merge_target(tx, proposal, verdict, scope_id, now)
+    verdict = _cited_support_verdict(tx, proposal, roots) if positioned(proposal) else None
+    condition_issue, conditions_changed = None, False
+    if verdict is not None:
+        old_conditions = sorted(set(proposal["conditions"]))
+        proposal, condition_issue = canonicalize_verdict_conditions(proposal, roots, verdict)
+        conditions_changed = sorted(set(proposal["conditions"])) != old_conditions
+    existing_target = (
+        tx.claims.version(verdict.target_ref, verdict.target_revision)
+        if verdict and verdict.target_ref is not None and verdict.target_revision is not None
+        else None
+    )
+    skip_target = condition_issue is not None or (
+        conditions_changed
+        and existing_target is not None
+        and sorted(set(existing_target.payload["conditions"])) != sorted(set(proposal["conditions"]))
+    )
+    target = None if skip_target else _merge_target(tx, proposal, verdict, scope_id, now)
     if target is not None and target["kind"] != proposal["kind"]:
-        # A slot keeps the kind of its claim, and that kind's rules decide what the slot may be told and by whom.
         proposal = cast(ClaimProposal, dict(proposal, kind=target["kind"]))
     support_state = verdict.state if verdict else None
     if positioned(proposal) and support_state is None:
         support_state = "supported" if qualify(proposal, roots, _legacy=True).state == "active" else "unavailable"
     if not positioned(proposal):
+        if requires_semantic_judge() and proposal["kind"] != "alias":
+            support_state = "unavailable"
+            verdict = SupportVerdict("", "unavailable", judge_attempted=True)
         proposal = cast(ClaimProposal, name_frame(normalize_frame(proposal, roots), roots))
-    if subject_already_bound:
-        subject_bound, binding_issue = True, None
-    else:
+    subject_bound, binding_issue = (True, None)
+    if not subject_already_bound:
         proposal, subject_bound, binding_issue = bind_claim_subject(
             proposal, roots, semantic_support=positioned(proposal), verdict=verdict
         )
-    if binding_issue is not None:
-        target = None
-        qualification = Qualification("proposed", "inferred_suggestion", binding_issue)
+    if (issue := binding_issue or condition_issue) is not None:
+        target, qualification = None, Qualification("proposed", "inferred_suggestion", issue)
     else:
         qualification = qualify(
             proposal,
@@ -542,7 +596,8 @@ def _qualify_incoming(
     if target is not None:
         proposal = deepcopy(proposal)
         proposal.update(subject=target["subject"], predicate=target["predicate"])
-    return proposal, qualification, verdict is not None and verdict.action == "duplicate"
+    proposal = _reconciled_statement_kind(proposal, qualification, verdict)
+    return proposal, qualification, not skip_target and verdict is not None and verdict.action == "duplicate"
 
 
 def _related_fact_slots(tx, scope_id, proposal):
@@ -731,11 +786,21 @@ def _repeat_claim(tx, proposal, roots, history, previous, qualification, denial_
     return None
 
 
-def apply_claim(tx, proposal: ClaimProposal, scope_id: str, now: str, *, _subject_bound: bool = False) -> Mutation:
+def apply_claim(
+    tx,
+    proposal: ClaimProposal,
+    scope_id: str,
+    now: str,
+    *,
+    _subject_bound: bool = False,
+    allowed_kinds=None,
+) -> Mutation:
     """Publish a grounded assertion and its slot transition in the same transaction."""
     roots = _claim_roots(tx, proposal, check_turn=True)
 
     proposal, qualification, semantic_duplicate = _qualify_incoming(tx, proposal, roots, scope_id, now, _subject_bound)
+    if allowed_kinds is not None and proposal["kind"] not in allowed_kinds:
+        raise ContractError("DERIVATION_INVALID", "allowed_kinds")
     history = _slot_history(tx, scope_id, proposal)
     previous = next((v for v in history if v.revision == v.current_revision), None)
     reviewed = held_proposal(tx, proposal, scope_id, history)
@@ -825,14 +890,14 @@ def register_applied_candidate(tx, mutation: Mutation, now: str, *, schedule_ini
     )
 
 
-def apply_claim_frames(tx, proposal, scope_id, now):
+def apply_claim_frames(tx, proposal, scope_id, now, *, allowed_kinds=None):
     roots = tx.claims.roots(evidence_refs(proposal))
     items = []
     frames: list[ClaimProposal] = (
         [proposal] if positioned(proposal) else cast(list[ClaimProposal], expand_frames(proposal, roots))
     )
     for frame in frames:
-        item = apply_claim(tx, frame, scope_id, now)
+        item = apply_claim(tx, frame, scope_id, now, allowed_kinds=allowed_kinds)
         register_applied_candidate(tx, item, now)
         items.append(item)
     return items

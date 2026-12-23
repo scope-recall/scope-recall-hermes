@@ -17,6 +17,8 @@ from scope_recall.adapters.clients.identity import resolve_runtime_audience, tru
 from scope_recall.adapters.clients.mcp_server import build_server
 from scope_recall.contracts import ContractError
 from scope_recall.core import CoreConfig, MemoryCore
+from scope_recall.core.management import MemoryManagement
+from scope_recall.core.restore import InstallationMaintenance
 
 from tests.host.test_local_account_pin import shared_world
 from tests.host.test_mutation_authorization import mutation
@@ -347,3 +349,164 @@ def test_codex_deleted_opener_is_not_reimported_for_binding(native_codex):
     with pytest.raises(ContractError):
         w.call("revise", w.body, dict(w.meta, callId="TEST-new-call"))
     assert w.core.current_claim(w.context, w.claim.ref).revision == 1
+
+
+REVIEW_TEXT = "TEST-atlas finish copper."
+REVIEW_CLAIM = dict(
+    kind="decision",
+    subject="TEST-atlas",
+    predicate="finish",
+    value_text="copper",
+    statement_kind="decision",
+    conditions=[],
+)
+
+
+def _review_counts(w):
+    with w.core.storage.read(w.context) as tx:
+        return {
+            name: tx._check().execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+            for name in ("source_events", "claims", "work_items")
+        }
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_codex_review_claim_publishes_only_through_owner_review(native_codex, decision):
+    w = native_codex
+    owner = MemoryManagement(w.core, InstallationMaintenance(w.context))
+    owner.set_review_policy(w.scope, True, expected_version=0)
+    body = dict(protocol_version="1.1", content=REVIEW_TEXT, review_claim=dict(REVIEW_CLAIM))
+    w.prepare(REVIEW_TEXT, tool="propose_memory", payload=body)
+    sources_before = _review_counts(w)["source_events"]
+    result = w.call("propose_memory", body)["result"]
+    assert result["authority"] == "owner_review_only"
+    assert result["review_state"] == "pending"
+    assert _review_counts(w)["source_events"] == sources_before
+    items = owner.reviews(source="fact")["items"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["content"] == "copper"
+    ref = item["key"][1]
+    assert w.core.current_claim(w.context, ref) is None
+    owner.review_decide(item["key"], decision, expected_version=item["version"])
+    assert owner.reviews(source="fact")["items"] == []
+    if decision == "approve":
+        current = w.core.current_claim(w.context, ref)
+        assert current is not None
+        assert current.payload["value_text"] == "copper"
+        assert current.state == "active"
+    else:
+        assert w.core.current_claim(w.context, ref) is None
+        rejected = w.core.claim_history(w.context, ref)[-1]
+        assert rejected.state == "proposed"
+        assert rejected.reason == "owner_review_rejected"
+
+
+def test_codex_review_claim_accepts_chinese_fragment_quote(native_codex):
+    w = native_codex
+    owner = MemoryManagement(w.core, InstallationMaintenance(w.context))
+    owner.set_review_policy(w.scope, True, expected_version=0)
+    text = "请先确认 TEST-atlas 的配色改为琥珀色，再保存。"
+    quote = "TEST-atlas 的配色改为琥珀色"
+    body = dict(
+        protocol_version="1.1",
+        content=quote,
+        review_claim=dict(REVIEW_CLAIM, predicate="配色", value_text="琥珀色"),
+    )
+    w.prepare(text, tool="propose_memory", payload=body)
+    result = w.call("propose_memory", body)["result"]
+    assert result["authority"] == "owner_review_only"
+    assert result["review_state"] == "pending"
+    items = owner.reviews(source="fact")["items"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["content"] == "琥珀色"
+    span = item["evidence"][0]
+    assert span["quote"] == quote
+    assert span["start"] == text.index(quote)
+    assert span["end"] == span["start"] + len(quote)
+    assert w.core.source(w.context, span["source_ref"], span["source_revision"]).event["content"] == text
+    assert w.core.current_claim(w.context, item["key"][1]) is None
+
+
+@pytest.mark.parametrize("field", ["subject", "predicate", "value_text", "condition"])
+def test_codex_review_claim_refuses_blank_text(native_codex, field):
+    w = native_codex
+    owner = MemoryManagement(w.core, InstallationMaintenance(w.context))
+    owner.set_review_policy(w.scope, True, expected_version=0)
+    claim = dict(REVIEW_CLAIM)
+    if field == "condition":
+        claim["conditions"] = [" "]
+    else:
+        claim[field] = " "
+    body = dict(protocol_version="1.1", content=REVIEW_TEXT, review_claim=claim)
+    w.prepare(REVIEW_TEXT, tool="propose_memory", payload=body)
+    before = _review_counts(w)
+    with pytest.raises(ContractError):
+        w.call("propose_memory", body)
+    assert _review_counts(w) == before
+    assert owner.reviews(source="fact")["items"] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "disabled",
+        "empty",
+        "mismatch",
+        "ambiguous",
+        "forged_source",
+        "mixed_refs",
+        "allowed_kinds",
+        "tampered",
+        "unsupported_value",
+        "value_outside_quote",
+    ],
+)
+def test_codex_review_claim_refusals_leave_no_pending_review_or_source(native_codex, case):
+    w = native_codex
+    owner = MemoryManagement(w.core, InstallationMaintenance(w.context))
+    if case != "disabled":
+        owner.set_review_policy(w.scope, True, expected_version=0)
+    text = REVIEW_TEXT
+    body = dict(protocol_version="1.1", content=REVIEW_TEXT, review_claim=dict(REVIEW_CLAIM))
+    if case == "empty":
+        body["content"] = ""
+    elif case == "mismatch":
+        text = "TEST-atlas finish silver."
+        body["content"] = "TEST-atlas finish copper."
+    elif case == "ambiguous":
+        text = REVIEW_TEXT + " " + REVIEW_TEXT
+    elif case == "forged_source":
+        source = w.capture("TEST-forged-source", "TEST-atlas finish copper.")
+        body["review_claim"].update(source_ref=source.ref, source_revision=1)
+    elif case == "mixed_refs":
+        source = w.capture("TEST-mixed-reference", "TEST unrelated reference.")
+        body["evidence_refs"] = [f"{source.ref}@1"]
+    elif case == "allowed_kinds":
+        owner.set_memory_instruction(w.scope, "只记事实", allowed_kinds=["fact"])
+    elif case == "unsupported_value":
+        body["review_claim"]["value_text"] = "platinum"
+    elif case == "value_outside_quote":
+        text = "TEST-atlas finish copper. TEST-atlas finish platinum."
+        body["content"] = "TEST-atlas finish copper."
+        body["review_claim"]["value_text"] = "platinum"
+    w.prepare(text, tool="propose_memory", payload=body)
+    call_body = body
+    if case == "tampered":
+        call_body = dict(body, review_claim=dict(body["review_claim"], value_text="silver"))
+    before = _review_counts(w)
+    pending = owner.reviews(source="fact")["items"]
+    refusals = {
+        "disabled": ("ACCESS_DENIED", "owner_review"),
+        "unsupported_value": ("DERIVATION_INVALID", "evidence_value"),
+        "value_outside_quote": ("DERIVATION_INVALID", "evidence_value"),
+        "tampered": ("ACCESS_DENIED", "request_message_binding"),
+    }
+    with pytest.raises(ContractError) as error:
+        w.call("propose_memory", call_body)
+    if case in refusals:
+        assert (error.value.code, error.value.field) == refusals[case]
+    assert _review_counts(w) == before
+    assert owner.reviews(source="fact")["items"] == pending
+    assert pending == []

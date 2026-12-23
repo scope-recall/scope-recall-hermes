@@ -47,6 +47,18 @@ WORKER_ENVIRONMENT_FORBIDDEN = frozenset(
 )
 
 
+def bindings_match(expected: InstanceBinding, actual: InstanceBinding) -> bool:
+    """Compare trusted identities and their resolved storage directories without side effects."""
+    return (
+        expected.agent_id == actual.agent_id
+        and expected.installation_id == actual.installation_id
+        and expected.data_directory.resolve() == actual.data_directory.resolve()
+        and expected.scope_ids == actual.scope_ids
+        and expected.test_mode == actual.test_mode
+        and expected.installation_kind == actual.installation_kind
+    )
+
+
 @dataclass(frozen=True)
 class VectorRuntimeConfig:
     backend: str

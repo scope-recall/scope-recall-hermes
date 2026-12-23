@@ -344,9 +344,16 @@ def claim_embedding_text(payload: dict) -> str:
     """
     if not isinstance(payload, dict):
         raise ContractError("INPUT_INVALID", "claim_embedding_text")
-    statement = " ".join(
-        part for field in ("subject", "predicate", "value_text") if (part := str(payload.get(field) or "").strip())
-    )
+    subj = str(payload.get("subject") or "").strip()
+    parts = [
+        *([] if subj.startswith(("principal:", "unresolved-source:")) else ([subj] if subj else [])),
+        *(str(payload.get(field) or "").strip() for field in ("predicate", "value_text")),
+    ]
+    if payload.get("kind") == "procedure" and not str(payload.get("value_text") or "").strip():
+        proc = payload.get("procedure")
+        if isinstance(proc, dict):
+            parts.extend(str(step).strip() for step in proc.get("method") or () if str(step).strip())
+    statement = " ".join(part for part in parts if part) or subj
     conditions = payload.get("conditions")
     if isinstance(conditions, (list, tuple)):
         qualifiers = " ".join(text for item in conditions if (text := str(item).strip()))
@@ -443,7 +450,7 @@ class RecallPolicy:
         if not specific:
             if _observed_common_topic(query, term_frequencies, corpus_size):
                 return strong or (score + VECTOR_SCORE_TOLERANCE >= base and matched.issuperset(asked))
-            if _unindexed_script(query):
+            if _unindexed_script(query, term_frequencies):
                 return strong
             return candidate.kind in {"claim", "procedure"} and bool(set(asked) - present.keys())
         return strong or bool(anchors.intersection(matched))
@@ -1378,10 +1385,14 @@ def _observed_common_topic(query: str, frequencies: dict[str, int], corpus_size:
     )
 
 
-def _unindexed_script(query: str) -> bool:
-    """Distinguish text in unindexed scripts from an indexed query with its framing removed."""
-    return not meaningful_query_terms(query) and any(
-        char.isalpha() and not char.isascii() and CJK_RUN.fullmatch(char) is None for char in query
+def _unindexed_script(query: str, term_frequencies: dict[str, int] | None = None) -> bool:
+    """Distinguish text in unindexed scripts (or newly indexed non-ASCII/non-Hanzi scripts absent from a legacy index)
+    from an indexed query with its framing removed."""
+    terms = meaningful_query_terms(query)
+    if not terms:
+        return any(char.isalpha() and not char.isascii() and CJK_RUN.fullmatch(char) is None for char in query)
+    return term_frequencies is not None and all(
+        not term.isascii() and CJK_RUN.fullmatch(term) is None and term_frequencies.get(term, 0) == 0 for term in terms
     )
 
 
@@ -1391,7 +1402,7 @@ def query_has_specific_anchor(query: str, term_frequencies: dict[str, int] | Non
         return True
     if term_frequencies is None or corpus_size < MATURE_CORPUS_SIZE:
         return True
-    if _unindexed_script(query) or _observed_common_topic(query, term_frequencies, corpus_size):
+    if _unindexed_script(query, term_frequencies) or _observed_common_topic(query, term_frequencies, corpus_size):
         return True
     content_terms = asked_terms(query)
     present, specific, _anchors = query_term_information(content_terms, query, term_frequencies, corpus_size)

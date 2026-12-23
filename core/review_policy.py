@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 
 from ..contracts import ContractError
-from .claims import persisted_claim_payload
+from .claims import STATED_VALUE_KINDS, persisted_claim_payload, same_assertion
 
 PENDING = "owner_review_required"
 PENDING_OBSERVATION = "owner_review_observation"
@@ -60,11 +60,65 @@ def set_policy(tx, clock, scope_id, enabled, expected_version):
     return policy(tx, scope_id)
 
 
+def _reviewed_span(payload):
+    """Return the single positioned span of a stated-value review."""
+    if payload.get("kind") not in STATED_VALUE_KINDS:
+        return None
+    spans = payload.get("evidence_spans")
+    if not isinstance(spans, list) or len(spans) != 1:
+        return None
+    span = spans[0]
+    if not isinstance(span, dict):
+        return None
+    quote = span.get("quote")
+    if not isinstance(quote, str) or not quote:
+        return None
+    start, end = span.get("start"), span.get("end")
+    if (
+        type(span.get("source_ref")) is not str
+        or not span["source_ref"]
+        or type(span.get("source_revision")) is not int
+        or span["source_revision"] < 1
+        or type(start) is not int
+        or type(end) is not int
+        or start < 0
+        or end != start + len(quote)
+    ):
+        return None
+    return span
+
+
+def _same_evidence_replay(payload, stored):
+    """Whether two owner-review payloads place the same value at one source location."""
+    if not same_assertion(stored, payload):
+        return False
+    span, previous = _reviewed_span(payload), _reviewed_span(stored)
+    if span is None or previous is None:
+        return False
+    identity = (span["source_ref"], span["source_revision"])
+    if identity != (previous["source_ref"], previous["source_revision"]):
+        return False
+    value = payload.get("value_text")
+    if not isinstance(value, str) or not value:
+        return False
+    starts = []
+    for item in (span, previous):
+        quote = item["quote"]
+        at = quote.find(value)
+        if at < 0 or quote.rfind(value) != at:
+            return False
+        starts.append(item["start"] + at)
+    return starts[0] == starts[1]
+
+
 def held_proposal(tx, proposal, scope_id, history):
-    """Keep exact held/rejected replays held even after the policy is disabled."""
+    """Keep held and rejected replays at their recorded native versions after policy changes."""
     payload = persisted_claim_payload(proposal)
     for version in reversed(history):
         if version.reason in REVIEW_REASONS and version.payload == payload:
+            return version
+    for version in reversed(history):
+        if version.reason in REVIEW_REASONS and _same_evidence_replay(version.payload, payload):
             return version
     return None
 

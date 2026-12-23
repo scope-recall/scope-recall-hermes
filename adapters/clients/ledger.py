@@ -33,6 +33,10 @@ def _records(config: SharedClientConfig):
 
 
 def _session(config: CodexInstallationConfig | SharedClientConfig, path: Path) -> tuple[str, str] | None:
+    """The session a record belongs to and its directory, or None when it is unreadable or an agent's own."""
+    host = config.host if isinstance(config, SharedClientConfig) else "codex"
+    if transcript.agent_session(host, {"transcript_path": str(path)}):
+        return None
     if isinstance(config, SharedClientConfig) and config.host == "claude-code":
         return path.stem, str(config.home)
     if isinstance(config, SharedClientConfig) and config.host == "workbuddy":

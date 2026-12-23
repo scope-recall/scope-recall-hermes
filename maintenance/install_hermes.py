@@ -69,6 +69,7 @@ def registration(instance: Path, python_executable: Path | None) -> str:
                 text=True,
                 timeout=15,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if probe.returncode or json.loads(probe.stdout) is not True:
                 return "entry_point_missing"

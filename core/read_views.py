@@ -22,6 +22,7 @@ from ..contracts import (
 )
 from . import private
 from .aliases import entity_alias_proof, validate_alias_source, validate_alias_target
+from .candidate_lifecycle import SELF_SUBJECTS, is_self_subject, normalize_subject_token
 from .claim_storage import parse_source_ref
 from .claims import ClaimVersion, effective_origin, evidence_refs, select_effective
 from .model_content import WITHHELD_PREFIX, withhold_secret_items
@@ -41,7 +42,7 @@ _SECTION_FOR_KIND = {
 }
 _SECTION_ORDER = ("facts", "preferences", "constraints", "decisions", "pending_intentions")
 _RELEASE_ERRORS = frozenset({"VERSION_CONFLICT", "SOURCE_MISSING"})
-_CURRENT_SUBJECT_ALIASES = frozenset({"user", "current_user", "用户", "我", "me", "myself", "i"})
+_CURRENT_SUBJECT_ALIASES = SELF_SUBJECTS
 
 
 # -- request and subject ------------------------------------------------------
@@ -61,7 +62,7 @@ def _verified_current_principal(context: TrustedContext) -> str | None:
 
 def _profile_subject(context: TrustedContext, requested: str) -> str:
     """Bind explicit current-person aliases to an attested speaker or local entry owner."""
-    if requested.casefold() not in _CURRENT_SUBJECT_ALIASES:
+    if not is_self_subject(requested):
         return requested
     principal_ref = _verified_current_principal(context)
     if principal_ref is None and context.subject_resolver is not None:
@@ -70,6 +71,35 @@ def _profile_subject(context: TrustedContext, requested: str) -> str:
     if principal_ref is None:
         raise ContractError("IDENTITY_UNBOUND", "subject")
     return principal_ref
+
+
+def _subject_readable_in_view(context: TrustedContext, subject: object, *, via_alias: bool = False) -> bool:
+    """Fence internal C1 principal and unresolved subjects in explicit read views."""
+    norm = normalize_subject_token(subject)
+    folded = norm.casefold()
+    if not norm or is_self_subject(norm) or folded.startswith("unresolved-source:"):
+        return False
+    if not folded.startswith("principal:"):
+        return True
+    if type(subject) is not str or subject != norm or not subject.startswith("principal:"):
+        return False
+    current, resolver = _verified_current_principal(context), context.subject_resolver
+    if current is not None:
+        approved = resolver(current) if resolver is not None else ()
+        return subject == current or (current in approved and subject in approved)
+    return resolver is not None and (subject in resolver(None) or bool(via_alias and subject in resolver(subject)))
+
+
+def _readable_owner_subjects(
+    context: TrustedContext, subject: str | None, *, owner_view: bool, via_alias: bool = False
+) -> tuple[str, ...]:
+    if not owner_view or subject is None or not _subject_readable_in_view(context, subject, via_alias=via_alias):
+        return ()
+    return context.subject_resolver(subject) if context.subject_resolver is not None else ()
+
+
+def _filter_readable_names(context: TrustedContext, names: tuple[str, ...], *, via_alias: bool) -> tuple[str, ...]:
+    return tuple(name for name in names if _subject_readable_in_view(context, name, via_alias=via_alias))
 
 
 def _budget_bytes(value: object) -> int:
@@ -290,10 +320,11 @@ def _literal_audiences(tx, names, now):
 
 def resolve_subject(tx, queried: str, now: str, *, owner_view: bool = False) -> _AliasResolution:
     """Resolve admitted aliases; read views also require a complete proof within the release bound."""
-    resolver = tx.context.subject_resolver if owner_view else None
-    owners = resolver(queried) if resolver is not None else ()
+    owners = _readable_owner_subjects(tx.context, queried, owner_view=owner_view)
     if owners or _verified_current_principal(tx.context) == queried:
         return _AliasResolution("literal", queried, (), False, owners or (queried,), owners)
+    if owner_view and not _subject_readable_in_view(tx.context, queried):
+        return _AliasResolution("literal", queried, (), False, (), ())
     names, edges, capped = _alias_component(tx, queried, now)
     if capped:
         return _AliasResolution("ambiguous", None, (), True)
@@ -308,15 +339,21 @@ def resolve_subject(tx, queried: str, now: str, *, owner_view: bool = False) -> 
     origins = {a.payload["alias"]["name"] for a, t, _s in edges if a.payload["alias"]["name"] != t.payload["subject"]}
     canonical = destinations - origins
     canonical_subject = min(canonical) if canonical else None
-    owner_subjects = resolver(canonical_subject) if resolver is not None and canonical_subject is not None else ()
+    owner_subjects = _readable_owner_subjects(tx.context, canonical_subject, owner_view=owner_view, via_alias=True)
     if owner_subjects and not canonical.issubset(owner_subjects):
         owner_subjects = ()
     # Ownership permits facts under approved principals across audiences. A literal
     # name elsewhere still belongs to that audience and cannot inherit this alias.
     owner_conflict = owner_subjects and bool(_literal_audiences(tx, names - set(owner_subjects), now) - alias_audiences)
     literal_conflict = bool(tx.claims.subject_audiences((queried,), all_kinds=True)) and queried not in canonical
+    blocked_canonical = (
+        owner_view
+        and canonical_subject is not None
+        and not _subject_readable_in_view(tx.context, canonical_subject, via_alias=True)
+    )
     if (
-        (len(audiences) != 1 and (not owner_subjects or owner_conflict))
+        blocked_canonical
+        or (len(audiences) != 1 and (not owner_subjects or owner_conflict))
         or (len(canonical) != 1 and not owner_subjects)
         or (literal_conflict and not all(semantic for _a, _t, semantic in edges))
     ):
@@ -375,11 +412,17 @@ class _Unavailable:
 Selector = Callable[[object, str, str, _AliasResolution], _Selection]
 
 
-def _select_versions(tx, refs: tuple[str, ...], now: str) -> tuple[ClaimVersion, ...]:
+def _select_versions(tx, refs: tuple[str, ...], now: str, *, via_alias: bool = False) -> tuple[ClaimVersion, ...]:
     selected = []
     for ref in refs:
         version = _load_effective(tx, ref, now)
-        if version is not None and _is_current_statement(version) and _claim_evidence_live(tx, version, now):
+        if (
+            version is not None
+            and _is_current_statement(version)
+            and _subject_readable_in_view(tx.context, version.payload.get("subject"), via_alias=via_alias)
+            and _subject_readable_in_view(tx.context, version.payload.get("value_text"), via_alias=via_alias)
+            and _claim_evidence_live(tx, version, now)
+        ):
             selected.append(version)
     return tuple(selected)
 
@@ -729,12 +772,12 @@ def read_profile(storage, clock, context: TrustedContext, request) -> dict:
     lookup_subject = _profile_subject(context, payload["subject"])
 
     def select(tx, now: str, subject: str, resolution: _AliasResolution) -> _Selection:
-        groups = tuple(
-            tx.claims.list_refs(subject=name, limit=CANDIDATE_CAP) for name in resolution.subjects or (subject,)
-        )
+        via_alias = resolution.status == "resolved"
+        names = _filter_readable_names(context, resolution.subjects or (subject,), via_alias=via_alias)
+        groups = tuple(tx.claims.list_refs(subject=name, limit=CANDIDATE_CAP) for name in names)
         clipped, overflow = _clip_candidate_refs(*groups, reserved=resolution.fence)
         versions, truncated = _clip_versions_for_view(
-            _select_versions(tx, clipped, now), max_items=payload["max_items"]
+            _select_versions(tx, clipped, now, via_alias=via_alias), max_items=payload["max_items"]
         )
         return _Selection(versions, resolution.scan_capped or overflow, truncated)
 
@@ -795,11 +838,13 @@ def read_entity(storage, clock, context: TrustedContext, request) -> dict:
         incoming_refs: tuple[str, ...] = ()
         incoming_names: tuple[str, ...] = ()
         scan_hit = False
+        via_alias = resolution.status == "resolved"
         if want_out:
+            out_names = _filter_readable_names(context, resolution.names or (subject,), via_alias=via_alias)
             outgoing_refs = tuple(
                 dict.fromkeys(
                     ref
-                    for name in (resolution.names or (subject,))
+                    for name in out_names
                     for ref in tx.claims.list_refs(
                         subject=name, predicate=predicate, kind="fact" if probe else None, limit=CANDIDATE_CAP
                     )
@@ -807,7 +852,7 @@ def read_entity(storage, clock, context: TrustedContext, request) -> dict:
             )
             scan_hit = len(outgoing_refs) >= CANDIDATE_CAP
         if want_in:
-            incoming_names = resolution.names or (lookup_subject,)
+            incoming_names = _filter_readable_names(context, resolution.names or (lookup_subject,), via_alias=via_alias)
             collected: list[str] = []
             for name in incoming_names:
                 refs = tx.claims.list_refs(value_text=name, predicate=predicate, limit=CANDIDATE_CAP)
@@ -815,7 +860,7 @@ def read_entity(storage, clock, context: TrustedContext, request) -> dict:
                 collected.extend(refs)
             incoming_refs = tuple(dict.fromkeys(collected))
         clipped, overflow = _clip_candidate_refs(outgoing_refs, incoming_refs, reserved=resolution.fence)
-        loaded = _select_versions(tx, clipped, now)
+        loaded = _select_versions(tx, clipped, now, via_alias=via_alias)
         outgoing = {v.ref for v in loaded if v.ref in outgoing_refs and (not probe or v.payload["kind"] == "fact")}
         incoming = {v.ref for v in loaded if v.ref in incoming_refs and v.payload.get("value_text") in incoming_names}
         versions, truncated = _clip_versions_for_view(

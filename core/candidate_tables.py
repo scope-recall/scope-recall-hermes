@@ -19,6 +19,7 @@ from ..contracts import ContractError
 from .candidate_debounce import parse_stamp, settle_reason, slowed_until
 from .candidate_lifecycle import CandidateSnapshot
 from .evidence_question import DERIVATION_ROOT_ORIGINS, evidence_text, is_first_hand, question_digest, restates
+from .review_policy import REVIEW_REASONS
 
 #: Characters of evidence content one candidate evaluation may carry.
 #:
@@ -37,6 +38,12 @@ ECHO_ORIGINS = frozenset({"memory_reinjection"})
 
 #: Fact states a candidate may still be judged in.
 JUDGEABLE_STATES = frozenset({"proposed", "disputed"})
+
+
+def is_auto_evaluable(state: str, reason: str | None) -> bool:
+    """Whether a claim version may be judged automatically rather than by owner review."""
+    return state in JUDGEABLE_STATES and reason not in REVIEW_REASONS
+
 
 #: A source's origin as the rules read it (``evidence_question.evidence_text``): an import
 #: speaks with the origin its provenance verified, an unverified one with none.  Stores an
@@ -65,7 +72,8 @@ STALE_QUESTION_REASON = "candidate_question_stale"
 #: from ``candidate_lifecycle l`` through ``HEAD_JOINS``.
 HEAD_COLUMNS = """l.candidate_ref,l.candidate_revision,l.scope_id,l.project_id,l.branch_id,
        l.processing_state,l.reason AS lifecycle_reason,l.rule_version AS lifecycle_rule,
-       v.state AS fact_state,v.payload_json,c.current_revision,c.read_blocked,c.suppressed"""
+       v.state AS fact_state,v.qualification_reason,v.payload_json,c.current_revision,
+       c.read_blocked,c.suppressed"""
 HEAD_JOINS = """JOIN claims c ON c.claim_id=l.candidate_ref
        JOIN claim_versions v ON v.claim_id=l.candidate_ref AND v.revision=l.candidate_revision"""
 
@@ -128,17 +136,25 @@ def awaits_first_judgement(processing_state: str, last_evaluated_at: str | None)
 
 
 def is_live_head(row) -> bool:
-    """The joined row still describes a current, readable, judgeable candidate."""
+    """The joined row still describes a current, readable, automatically judgeable candidate."""
     return (
         not row["read_blocked"]
         and not row["suppressed"]
         and row["current_revision"] == row["candidate_revision"]
-        and row["fact_state"] in JUDGEABLE_STATES
+        and is_auto_evaluable(row["fact_state"], row["qualification_reason"])
     )
 
 
 def _sql_values(values) -> str:
     return ",".join(f"'{value}'" for value in sorted(values))
+
+
+def auto_evaluable_sql(prefix: str = "") -> str:
+    """SQL reading of ``is_auto_evaluable``; an absent qualification reason is eligible."""
+    return (
+        f"{prefix}state IN ({_sql_values(JUDGEABLE_STATES)}) AND "
+        f"COALESCE({prefix}qualification_reason,'') NOT IN ({_sql_values(REVIEW_REASONS)})"
+    )
 
 
 def current_question_sql() -> str:
@@ -171,7 +187,7 @@ def eligible_candidate_sql(*, exclude_unresolved: bool = False) -> str:
         "c.current_revision=l.candidate_revision",
         "c.read_blocked=0",
         "c.suppressed=0",
-        f"v.state IN ({_sql_values(JUDGEABLE_STATES)})",
+        auto_evaluable_sql("v."),
         current_question_sql(),
     ]
     if exclude_unresolved:
@@ -727,9 +743,11 @@ __all__ = [
     "JUDGEABLE_STATES",
     "STALE_QUESTION_REASON",
     "CandidateTables",
+    "auto_evaluable_sql",
     "current_question_sql",
     "eligible_candidate_sql",
     "encode_refs",
+    "is_auto_evaluable",
     "is_live_head",
     "is_reachable",
     "parse_refs",

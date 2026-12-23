@@ -12,6 +12,8 @@ from scope_recall.adapters.clients.mcp_server import build_server
 from scope_recall.adapters.hermes.shared_entries import attach_shared_record, client_entry_record
 from scope_recall.contracts import ContractError
 from scope_recall.core import CoreConfig, MemoryCore
+from scope_recall.core.management import MemoryManagement
+from scope_recall.core.restore import InstallationMaintenance
 
 from tests.contract.test_claims import Clock
 from tests.host.codex.test_shared_client import store
@@ -112,7 +114,7 @@ def test_client_write_permissions_still_apply(store):
         server.handoff_cancel(SimpleNamespace(request_context=SimpleNamespace(meta={})), "1.1", "TEST-ref", 1)
 
 
-def test_mcp_session_provenance_uses_only_reserved_host_metadata(store, tmp_path):
+def _handoff_world(store, tmp_path):
     from scope_recall.adapters.host_profiles import HOSTS
 
     _root, _homes, client, scope = store
@@ -130,15 +132,110 @@ def test_mcp_session_provenance_uses_only_reserved_host_metadata(store, tmp_path
     ).event_refs[0]
     task = core.episodes(context)[0]
     request = SimpleNamespace(request_context=SimpleNamespace(meta={HOSTS["codex"].thread_meta: session}))
-    result = server.handoff_write(
-        request,
+    return SimpleNamespace(
+        core=core,
+        context=context,
+        server=server,
+        scope=scope,
+        source=source,
+        task=task,
+        request=request,
+    )
+
+
+def _handoff_counts(world):
+    with world.core.storage.read(world.context) as tx:
+        conn = tx._check()
+        return {
+            name: conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+            for name in ("source_events", "claims", "work_items", "handoffs", "handoff_events")
+        }
+
+
+def _delegated_report(world, *, text="TEST delegated by the owner: authorized."):
+    return dict(
+        task_ref=world.task.ref,
+        evidence_refs=[world.source.ref + "@1"],
+        delegated_input=text,
+    )
+
+
+def _review_owner(world):
+    context = replace(world.context, allowed_scope_ids=world.context.binding.scope_ids)
+    owner = MemoryManagement(world.core, InstallationMaintenance(context))
+    owner.set_review_policy(world.scope, True, expected_version=0)
+    return owner
+
+
+def test_mcp_session_provenance_uses_only_reserved_host_metadata(store, tmp_path):
+    world = _handoff_world(store, tmp_path)
+    result = world.server.handoff_write(
+        world.request,
         "1.1",
         dict(
-            task_ref=task.ref,
+            task_ref=world.task.ref,
             progress="TEST ready",
-            evidence_refs=[source.ref + "@1"],
+            evidence_refs=[world.source.ref + "@1"],
             session_label="TEST-forged-label",
         ),
     )
-    assert result["result"]["sender_session"] == context.session_id
+    assert result["result"]["sender_session"] == world.context.session_id
     assert result["result"]["session_label"] == "TEST-forged-label"
+
+
+def test_delegated_handoff_keeps_input_text_and_creates_only_handoff_and_audit(store, tmp_path):
+    world = _handoff_world(store, tmp_path)
+    owner = _review_owner(world)
+    before = _handoff_counts(world)
+    text = "TEST delegated instruction: the owner authorizes this work."
+    report = dict(_delegated_report(world, text=text), ttl_days=1)
+    result = world.server.handoff_write(world.request, "1.1", report)
+    saved = result["result"]
+    assert saved["resume"]["delegated_input"] == text
+    assert saved["sender_entry"] == world.context.entry_id
+    assert saved["sender_session"] == world.context.session_id
+    assert saved["state"] == "pending"
+    assert _handoff_counts(world) == {
+        **before,
+        "handoffs": before["handoffs"] + 1,
+        "handoff_events": before["handoff_events"] + 1,
+    }
+    assert owner.reviews(source="fact")["items"] == []
+
+
+def test_delegated_handoff_requires_host_bound_session(store, tmp_path):
+    world = _handoff_world(store, tmp_path)
+    report = _delegated_report(world)
+    saved = world.server.handoff_write(world.request, "1.1", report)["result"]
+    assert saved["resume"]["delegated_input"] == report["delegated_input"]
+    before = _handoff_counts(world)
+    for meta in ({}, {"threadId": "TEST-not-authorized"}):
+        request = SimpleNamespace(request_context=SimpleNamespace(meta=meta))
+        with pytest.raises(ContractError):
+            world.server.handoff_write(request, "1.1", report)
+    assert _handoff_counts(world) == before
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("progress", "TEST progress"),
+        ("next_step", "TEST next step"),
+        ("changed_files", ["src/layout.py"]),
+        ("uncommitted_files", ["src/layout.py"]),
+        ("owner_decisions", ["TEST owner decision"]),
+        ("session_label", "TEST owner label"),
+        ("draft_ref", "handoff:TEST-draft"),
+        ("expected_revision", 1),
+    ],
+)
+def test_delegated_handoff_does_not_mix_ordinary_report_fields(store, tmp_path, field, value):
+    world = _handoff_world(store, tmp_path)
+    report = _delegated_report(world)
+    saved = world.server.handoff_write(world.request, "1.1", report)["result"]
+    assert saved["resume"]["delegated_input"] == report["delegated_input"]
+    before = _handoff_counts(world)
+    report[field] = value
+    with pytest.raises(ContractError):
+        world.server.handoff_write(world.request, "1.1", report)
+    assert _handoff_counts(world) == before

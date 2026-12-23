@@ -147,6 +147,9 @@ def _preview_page(hook, session, audience, page, rejected):
 
 
 def _read_record(hook, path, since, until, authorized, *, execute, rejected):
+    if transcript.agent_session(hook.host, {"transcript_path": str(path)}):
+        _increment(rejected, "agent_run")
+        return None, {}
     identity = _session(hook.config, path)
     if identity is None:
         _increment(rejected, "invalid_session")

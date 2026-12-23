@@ -9,6 +9,7 @@ import logging
 import sqlite3
 import threading
 import time
+from contextvars import copy_context
 from typing import TYPE_CHECKING, Any
 
 from scope_recall.contracts import ContractError, TrustedContext
@@ -241,8 +242,14 @@ class SessionBinding:
                 except Exception as exc:  # noqa: BLE001 - background failures must not reach the host
                     _log.debug("Query embedding warm-up failed: %s", type(exc).__name__)
 
+            caller_context = copy_context()
             try:
-                self._warm_thread = threading.Thread(target=warm, name="scope-recall-query-warm", daemon=True)
+                self._warm_thread = threading.Thread(
+                    target=caller_context.run,
+                    args=(warm,),
+                    name="scope-recall-query-warm",
+                    daemon=True,
+                )
                 self._warm_thread.start()
             except Exception as exc:  # noqa: BLE001 - thread startup must not break session binding
                 _log.debug("Query embedding warm-up could not start: %s", type(exc).__name__)

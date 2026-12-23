@@ -542,6 +542,8 @@ def read_control(config):
     if path.is_symlink() or path.stat().st_size > 65536:
         raise ValueError("autostart_control_invalid")
     control = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(control, dict):
+        raise ValueError("autostart_control_invalid")
     if control.get("installation_id") != config.binding.installation_id or type(control.get("enabled")) is not bool:
         raise ValueError("autostart_binding_invalid")
     legacy = "ScopeRecall-" + hashlib.sha256(config.binding.installation_id.encode()).hexdigest()[:20]

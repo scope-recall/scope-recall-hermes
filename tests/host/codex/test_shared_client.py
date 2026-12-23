@@ -3847,6 +3847,30 @@ def test_a_kept_handler_is_made_anew_when_the_entry_s_pointer_or_grants_change(r
         before = endpoint._kept_stamp()
 
 
+def test_entry_files_do_not_watch_a_home_dotenv(resident):
+    """A `.env` beside an entry is not a plugin input file, while real input files remain watched."""
+    import os
+
+    from scope_recall.adapters.clients.local_endpoint import entry_files
+
+    _root, client, endpoint = resident
+    dotenv = client / ".env"
+    dotenv.write_text("TEST_SCOPE_RECALL_KEY=TEST-dotenv\n", encoding="utf-8")
+    files = entry_files(client)
+    assert files and dotenv not in files
+    before = endpoint._kept_stamp()
+    dotenv.write_text("TEST_SCOPE_RECALL_KEY=TEST-rotated\n", encoding="utf-8")
+    assert endpoint._kept_stamp() == before
+    watched = next(path for path in files if path.is_file())
+    status = watched.stat()
+    changed = (status.st_atime_ns, status.st_mtime_ns + 1_000_000_000)
+    os.utime(watched, ns=changed)
+    try:
+        assert endpoint._kept_stamp() != before
+    finally:
+        os.utime(watched, ns=(status.st_atime_ns, status.st_mtime_ns))
+
+
 def _embedding_entry(base, monkeypatch, *, delay=0.0):
     """A shared store whose Claude Code entry has a runtime: an embedding route to a loopback server that closes a
     connection idle for 1 s, as a provider closes an idle keep-alive one, and answers each request after ``delay``

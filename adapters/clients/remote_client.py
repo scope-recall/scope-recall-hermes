@@ -1041,6 +1041,9 @@ def run_hook(
     host = config["host"]
     if event == "PrivateCheck":
         return _private_check(config, {"payload": payload}, 2.0) or {}
+    if transcript.agent_session(host, payload):
+        # Only this side can read the record that says so; the server would take these for the person's words.
+        return {}
     wait = HOOK_TIMEOUTS[host].get(event)
     if wait is None:
         return {}

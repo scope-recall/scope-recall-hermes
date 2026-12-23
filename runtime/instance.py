@@ -995,11 +995,19 @@ class _Bounded:
 
 
 class _BoundedConsolidation(_Bounded):
-    methods = ("propose", "judge")
+    methods = ("propose", "judge", "judge_support_batch")
+
+    @property
+    def remaining_calls(self):
+        return getattr(self._inner, "remaining_calls", None)
 
 
 class _BoundedCandidate(_Bounded):
-    methods = ("evaluate_candidate",)
+    methods = ("evaluate_candidate", "judge")
+
+    @property
+    def remaining_calls(self):
+        return getattr(self._inner, "remaining_calls", None)
 
 
 class _BoundedEmbed(_Bounded):

@@ -30,8 +30,19 @@ LIST_LIMIT = 30
 BRIEF_LIMIT = 3
 _TEXT_FIELDS = ("progress", "next_step")
 _LIST_FIELDS = ("changed_files", "uncommitted_files", "owner_decisions", "evidence_refs")
+_DELEGATED_REQUIRED = frozenset(("task_ref", "evidence_refs", "delegated_input"))
+_DELEGATED_FIELDS = _DELEGATED_REQUIRED | {"ttl_days"}
 _WRITE_FIELDS = frozenset(
-    ("task_ref", "session_label", "ttl_days", "draft_ref", "expected_revision", *_TEXT_FIELDS, *_LIST_FIELDS)
+    (
+        "task_ref",
+        "session_label",
+        "ttl_days",
+        "draft_ref",
+        "expected_revision",
+        "delegated_input",
+        *_TEXT_FIELDS,
+        *_LIST_FIELDS,
+    )
 )
 
 
@@ -74,6 +85,20 @@ def _integer(value, field, maximum):
     return value
 
 
+def _validate_delegated(payload):
+    """Validate the delegated-only field set before any write path is selected."""
+    if not _DELEGATED_REQUIRED <= payload.keys() or not payload.keys() <= _DELEGATED_FIELDS:
+        raise ContractError("INPUT_INVALID", "delegated_report")
+    _string(payload.get("task_ref"), "task_ref")
+    _string(payload.get("delegated_input"), "delegated_input", limit=2048)
+
+
+def _require_delegated_session(context, session_known):
+    """Require an attached entry and a host-attested session for delegated input."""
+    if not session_known or context.entry_id is None:
+        raise ContractError("ACCESS_DENIED", "delegated_session")
+
+
 def validate(action, payload):
     """Apply one bounded request contract shared by MCP and provider tools."""
     allowed = {
@@ -84,6 +109,8 @@ def validate(action, payload):
     }
     if action not in allowed or type(payload) is not dict or not payload.keys() <= allowed[action]:
         raise ContractError("INPUT_INVALID", "handoff_request")
+    if action == "write" and "delegated_input" in payload:
+        _validate_delegated(payload)
     if action in {"accept", "cancel"}:
         _string(payload.get("ref"), "ref")
         _integer(payload.get("expected_revision"), "expected_revision", 2**63 - 1)
@@ -110,6 +137,16 @@ def tool_schemas() -> list[dict[str, Any]]:
         ttl_days=dict(type="integer", minimum=1, maximum=365),
         draft_ref=string,
         expected_revision=version,
+        delegated_input=dict(
+            type="string",
+            minLength=1,
+            maxLength=2048,
+            description=(
+                "Independent delegated-input report format: only task_ref, evidence_refs, delegated_input "
+                "and optional ttl_days are allowed. It is an external agent request for handoff and "
+                "audit only, never a user event or authorization."
+            ),
+        ),
     )
     operations = {
         "write": (
@@ -208,6 +245,14 @@ def _audit(tx, ref, revision, action, now, *, actor=None):
     conn.execute("UPDATE instance_meta SET memory_epoch=memory_epoch+1 WHERE singleton=1")
 
 
+def _report_fields(value: dict[str, Any]) -> dict[str, Any]:
+    """Strip private text from report fields while keeping evidence identifiers unchanged."""
+    return {
+        key: item if key in {"evidence_refs", "next_step_evidence_refs"} else _report_content(item)
+        for key, item in value.items()
+    }
+
+
 def _report_content(value):
     """Strip private text while keeping evidence identifiers unchanged for authority checks."""
     if isinstance(value, str):
@@ -215,10 +260,7 @@ def _report_content(value):
     if isinstance(value, list):
         return [cleaned for item in value if (cleaned := _report_content(item)) not in ("", None)]
     if isinstance(value, dict):
-        return {
-            key: item if key in {"evidence_refs", "next_step_evidence_refs"} else _report_content(item)
-            for key, item in value.items()
-        }
+        return _report_fields(value)
     return value
 
 
@@ -229,6 +271,8 @@ def _create(tx, task, payload, now, *, confirmed=True, draft_key=None, sender=No
     if project_key(tx.context) is None:
         raise ContractError("ACCESS_DENIED", "project_unbound")
     resume = {key: payload.get(key, "" if key in _TEXT_FIELDS else []) for key in (*_TEXT_FIELDS, *_LIST_FIELDS)}
+    if "delegated_input" in payload:
+        resume["delegated_input"] = payload["delegated_input"]
     for key in _TEXT_FIELDS:
         _string(resume[key], key, limit=2048, empty=True)
     for key in _LIST_FIELDS:
@@ -248,7 +292,9 @@ def _create(tx, task, payload, now, *, confirmed=True, draft_key=None, sender=No
     resume["goal"] = (
         task.resume.get("goal") if task.resume else {"text": task.ref, "evidence_refs": list(task.evidence_refs)}
     )
-    resume = _report_content(resume)
+    resume = _report_fields(resume)
+    if "delegated_input" in payload:
+        _string(resume.get("delegated_input"), "delegated_input", limit=2048)
     label = payload.get("session_label")
     if label is not None:
         _string(label, "session_label")
@@ -482,6 +528,8 @@ def page(tx, now, *, include_closed=False, limit=LIST_LIMIT, before=None, owner=
 def execute(core, context, action, payload, *, session_known=True):
     """Run a bounded tool operation using entry identity and the common write boundary."""
     validate(action, payload)
+    if action == "write" and "delegated_input" in payload:
+        _require_delegated_session(context, session_known)
     transaction = core.storage.read if action == "list" else core.storage.write
     with transaction(context) as tx:
         now = utc_timestamp(core.clock.utc_now())

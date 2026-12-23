@@ -16,21 +16,22 @@ from .candidate_lifecycle import (
     MAX_CANDIDATE_EVIDENCE,
     MAX_NON_FIRST_HAND_EVIDENCE,
     RULE_VERSION,
-    SELF_SUBJECTS,
     SOURCE_MATCH_LIMIT,
     CandidateRegistration,
     CandidateSourceTrigger,
     extract_trigger_terms,
+    is_self_subject,
     trigger_terms_for_payload,
 )
 from .candidate_tables import (
     ECHO_ORIGINS,
     EFFECTIVE_ORIGIN_SQL,
     EMPTY_FINGERPRINT,
-    JUDGEABLE_STATES,
     UNRESOLVED_SUBJECT_REASON,
     CandidateTables,
+    auto_evaluable_sql,
     encode_refs,
+    is_auto_evaluable,
     is_reachable,
     reachable_sql,
     rule,
@@ -498,6 +499,11 @@ class CandidateIntake(CandidateTables):
         question was already asked under this rule version.
         """
         conn = self._write()
+        if not conn.execute(
+            f"SELECT 1 FROM claim_versions v WHERE v.claim_id=? AND v.revision=? AND {auto_evaluable_sql('v.')}",
+            (candidate.ref, candidate.revision),
+        ).fetchone():
+            return None, False
         self.retire_unresolved_subjects(now=now, refs=((candidate.ref, candidate.revision),))
         row = self._lifecycle_row(candidate.ref, candidate.revision)
         if row is None or not is_reachable(row["processing_state"], row["reason"]):
@@ -756,7 +762,7 @@ class CandidateIntake(CandidateTables):
             f"""SELECT c.claim_id,v.revision FROM claims c JOIN claim_versions v
                  ON v.claim_id=c.claim_id AND v.revision=c.current_revision
                 WHERE {context} AND c.read_blocked=0 AND c.suppressed=0
-                  AND v.state IN ('proposed','disputed')
+                  AND {auto_evaluable_sql("v.")}
                   AND (c.claim_id>? OR (c.claim_id=? AND v.revision>?))
                   AND NOT EXISTS(SELECT 1 FROM candidate_lifecycle l
                       WHERE l.candidate_ref=c.claim_id AND l.candidate_revision=v.revision)
@@ -787,8 +793,12 @@ class CandidateIntake(CandidateTables):
 
 
 def _registration_target(candidate, prior, rule_version: str, now: str) -> tuple[str, str, str]:
-    """Where registration puts the candidate: ``(processing_state, reason, updated_at)``."""
-    judgeable = candidate.state in JUDGEABLE_STATES
+    """Where registration puts the candidate: ``(processing_state, reason, updated_at)``.
+
+    Only a judgeable fact outside owner review may enter automatic evaluation;
+    held and owner-decided versions keep their native review lifecycle.
+    """
+    judgeable = is_auto_evaluable(candidate.state, candidate.reason)
     if judgeable:
         state, reason = "pending_evaluation", "candidate_registered"
     elif candidate.state == "active":
@@ -823,7 +833,7 @@ def _speaks_to(payload, letters: str) -> bool:
         return True
 
     subject = str(payload.get("subject") or "") if isinstance(payload, dict) else ""
-    if subject.casefold() in SELF_SUBJECTS:
+    if is_self_subject(subject):
         return False
     named = nfkc_letters_and_digits(subject)
     return bool(named) and named in letters

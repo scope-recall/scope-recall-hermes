@@ -15,11 +15,27 @@ from tests.host.codex.test_shared_client import NOW, store
 class LaunchPort:
     """Extract only the synthetic launch messages and judge the preceding value by content."""
 
+    def __init__(self):
+        self.actions = []
+
     def propose(self, messages, **kwargs):
         body = json.loads(messages[-1]["content"])
         if "proposal" in body:
+            if not self.actions:
+                assert body["proposal"]
+                assert body["candidates"] == []
+                self.actions.append("new")
+                return json.dumps(
+                    dict(
+                        support="supported",
+                        action="new",
+                        target_ref=None,
+                        target_revision=None,
+                    )
+                )
             targets = [c for c in body["candidates"] if c["payload"]["value_text"] == "March 3"]
             assert len(targets) == 1
+            self.actions.append("update")
             return json.dumps(
                 dict(
                     support="supported",
@@ -91,7 +107,8 @@ def test_client_prompts_automatically_revise_only_when_speakers_allow_it(tmp_pat
         hook = CodexHookHandler.from_home(str(home), "codex")
     # Drain synchronously with a fixed port; no resident process or external model participates.
     monkeypatch.setattr(hook, "ensure_runtime", lambda *a, **k: None)
-    model = build_consolidation_model(LaunchPort())
+    port = LaunchPort()
+    model = build_consolidation_model(port)
     original_context = hook.context
     try:
         for index, value in enumerate(("March 3", "March 17")):
@@ -133,6 +150,8 @@ def test_client_prompts_automatically_revise_only_when_speakers_allow_it(tmp_pat
             )
             result = hook.core.drain_worker(context, max_items=32, remaining_seconds=30, consolidation=model)
             assert result.failed == 0 and not any(i.error_code for i in result.items)
+            expected_actions = ["new"] if index == 0 else ["new", "update"]
+            assert port.actions == expected_actions
             with hook.core.storage.read(context) as tx:
                 heads = tx._check().execute("SELECT claim_id FROM claims WHERE kind='decision'").fetchall()
             assert len(heads) == 1

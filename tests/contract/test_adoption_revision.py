@@ -156,13 +156,14 @@ class Port:
         return json.dumps(dict(support="supported", action="new", target_ref=None, target_revision=None))
 
 
-def has_database(core, ctx):
+def has_database(core, ctx, *, state="active"):
     with core.storage.read(ctx) as tx:
         return (
             tx._check()
             .execute(
                 "SELECT 1 FROM claims c JOIN claim_versions v ON v.claim_id=c.claim_id "
-                "AND v.revision=c.current_revision WHERE c.predicate='数据库' AND v.state='active'"
+                "AND v.revision=c.current_revision WHERE c.predicate='数据库' AND v.state=?",
+                (state,),
             )
             .fetchone()
             is not None
@@ -173,10 +174,20 @@ def test_one_call_cli_pass_publishes_ordinary_before_adoption(app):
     core, ctx = app
     assistant(core, ctx)
     owner = capture(core, ctx, "TEST-project 数据库 PostgreSQL。")
-    port = Port(owner, one_call=True)
+    log = []
+    port = Port(owner, one_call=True, log=log)
     core.drain_worker(ctx, consolidation=build_consolidation_model(port), max_items=8, remaining_seconds=20)
-    assert has_database(core, ctx)
+    # Ordinary consolidation publishes before adoption; stated decisions await their independent support review.
     assert port.log == ["ordinary"]
+    assert has_database(core, ctx, state="proposed")
+    assert not has_database(core, ctx, state="active")
+    for _ in range(3):
+        next_port = Port(owner, one_call=True, log=log)
+        core.drain_worker(ctx, consolidation=build_consolidation_model(next_port), max_items=8, remaining_seconds=20)
+        assert next_port.used <= 1
+    assert log.count("ordinary") == 1
+    assert log.count("support") == 1
+    assert has_database(core, ctx)
 
 
 def test_completed_stages_resume_without_repeating_or_resetting_cli_port(app):
@@ -191,7 +202,7 @@ def test_completed_stages_resume_without_repeating_or_resetting_cli_port(app):
     assert log.count("ordinary") == 1
     assert log.count("locate_adoption") == 1
     assert log.count("describe_adoption") == 1
-    assert log.count("support") == 1
+    assert log.count("support") == 2
     assert has_database(core, ctx)
     with core.storage.read(ctx) as tx:
         assert tx._check().execute("SELECT 1 FROM adoption_relations WHERE state='bound'").fetchone()

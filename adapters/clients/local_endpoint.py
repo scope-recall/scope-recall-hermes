@@ -52,6 +52,7 @@ from ...runtime.local_reranker import (
 )
 from ...runtime.validation import strict_int
 from ...runtime.worker_launch import detached_creationflags
+from ..credential_sources import is_profile_source
 from ..installation import MANIFEST_FILENAME
 from ..shared_entries import attachment_path, read_attachment
 from .config import CodexConfigError, file_stamp, load_shared_client
@@ -365,9 +366,9 @@ def entry_files(home: Path | str) -> tuple[Path, ...]:
     else:
         local_manifest = root / "scope-recall" / MANIFEST_FILENAME
         files = [local_manifest] if local_manifest.is_file() and not pointer.exists() else [pointer, local_manifest]
-    for extra in (root / ".scope-recall-install-receipt.json", root / ".env"):
-        if extra.is_file():
-            files.append(extra)
+    receipt = root / ".scope-recall-install-receipt.json"
+    if receipt.is_file():
+        files.append(receipt)
     return tuple(files)
 
 
@@ -600,6 +601,9 @@ class HookEndpoint:
         self._initial_host = host
         self.host = "*" if library else host
         self.binding = load_resident_target(self.home, host).to_binding() if library else None
+        if env_file is not None and is_profile_source(self.binding, env_file, home=self.home, host=host):
+            env_file = None
+            credentials = None
         self.routes: dict[tuple[str, str], KeptRecaller] = {}
         self._route_lock = threading.Lock()
         #: A worker-owned service advertises one endpoint for the entire library.
@@ -654,7 +658,11 @@ class HookEndpoint:
                         paths.append(rc)
             except Exception:  # noqa: BLE001 - best-effort sibling config watch
                 pass
-        return file_stamp(*paths)
+        stamp = file_stamp(*paths)
+        source_stamp = getattr(self._credentials, "stamp", None)
+        if callable(source_stamp):
+            return (source_stamp(), stamp)
+        return stamp
 
     def _kept_stamp(self) -> tuple:
         return file_stamp(*self._watched, *entry_files(self.home))
@@ -1152,18 +1160,32 @@ def _claim_resident_start_slot(
 
 
 def ensure_resident(
-    home: Path | str, host: str, *, minutes: int, env_file: Path | None = None, replace: bool = False
+    home: Path | str,
+    host: str,
+    *,
+    minutes: int,
+    env_file: Path | None = None,
+    replace: bool = False,
+    environment: dict[str, str] | None = None,
 ) -> str:
     """Ensure one library service from a worker pass, coalescing concurrent starts under the library lock.
 
     ``replace`` allows the worker to stop a proven process from another installed package before starting its own.
     Unproven processes are never signalled. A start stamp bounds attempts while a child imports and opens storage.
-    Returns a bounded status; it does not capture or modify memory content.
+    ``environment`` is the worker-selected child environment; it keeps the resident process from inheriting the
+    launcher's unrestricted ambient environment. Returns a bounded status; it does not capture or modify memory content.
     """
     if minutes <= 0:
         return "off"
     if package_upgrading():
         return "upgrading"
+    if env_file is not None:
+        try:
+            binding = load_resident_target(home, host).to_binding()
+        except (LookupError, OSError, RuntimeError, ValueError):
+            binding = None
+        if is_profile_source(binding, env_file, home=home, host=host):
+            env_file = None
     folder = endpoints(home)
     other = None
     if resident_running(home, host):
@@ -1188,7 +1210,15 @@ def ensure_resident(
     ]
     if env_file is not None:
         command += ["--env-file", str(env_file)]
-    if not start_detached(command, cwd=folder):
+    if environment is None and host == "hermes":
+        from ...runtime.worker_launch import resident_environment
+
+        environment = resident_environment()
+    if environment is not None:
+        started = start_detached(command, cwd=folder, environment=environment)
+    else:
+        started = start_detached(command, cwd=folder)
+    if not started:
         return "failed"
     return f"replaced:{other}" if other is not None else "started"
 
@@ -1222,7 +1252,7 @@ def package_upgrading() -> bool:
         return False
 
 
-def start_detached(command: list[str], *, cwd: Path) -> bool:
+def start_detached(command: list[str], *, cwd: Path, environment: dict[str, str] | None = None) -> bool:
     """Start ``command`` so that it outlives this process and its parent's job; whether it started."""
     import subprocess
 
@@ -1233,6 +1263,8 @@ def start_detached(command: list[str], *, cwd: Path) -> bool:
         "cwd": str(cwd),
         "close_fds": True,
     }
+    if environment is not None:
+        quiet["env"] = environment
     if os.name != "nt":
         try:
             subprocess.Popen(command, start_new_session=True, **quiet)

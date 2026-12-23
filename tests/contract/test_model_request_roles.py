@@ -46,6 +46,43 @@ def requests():
     }
 
 
+def test_judge_reads_conditions_from_the_source_not_from_the_proposal():
+    """An extracted trigger shown to the judge gets repeated, so a truncated one would confirm itself."""
+    from scope_recall.core.entity_resolution import entity_messages
+
+    text = "When quoting prices to buyers in Canada, show them in CAD."
+    source = _source(text)
+    span = dict(_span(source, text), start=0, end=len(text))
+    candidate = _candidate(source, [span])
+    payload = dict(candidate.payload, conditions=["TEST-truncated"])
+    steps = dict(payload, kind="procedure", procedure=dict(conditions=["TEST-truncated"], method=["show them in CAD"]))
+    nominated = ({"ref": candidate.ref, "revision": 1, "payload": payload},)
+    for proposal in (payload, steps):
+        body = json.loads(support_messages(proposal, (source,), nominated)[-1]["content"])
+        assert "TEST-truncated" not in json.dumps(body["proposal"])
+        assert text in json.dumps(body["sources"])
+        assert body["candidates"][0]["payload"]["conditions"] == ["TEST-truncated"]
+    assert payload["conditions"] == steps["procedure"]["conditions"] == ["TEST-truncated"]
+    for derived in ("adoption", "observation"):
+        body = json.loads(support_messages(payload, (source,), **{derived: True})[-1]["content"])
+        assert body["proposal"]["conditions"] == ["TEST-truncated"]
+    same_entity = entity_messages(SimpleNamespace(ref=candidate.ref, payload=payload), (source,), nominated)
+    assert json.loads(same_entity[-1]["content"])["proposal"]["conditions"] == ["TEST-truncated"]
+
+
+def test_judge_prompts_list_every_value_the_reply_may_use():
+    """A field without its full value list lets the judge answer with a word the reply check rejects."""
+    from scope_recall.core import support_batch
+    from scope_recall.core.semantic_proposals import _VERDICT_ENUMS
+
+    for name, allowed in _VERDICT_ENUMS.items():
+        assert f"{name} ({', '.join(allowed)})" in prompt_text("support"), name
+        if name in ("attribution", "polarity", "scope"):
+            assert f"{name} ({', '.join(allowed)})" in support_batch._DERIVED_SUPPORT, name
+        if name != "action":
+            assert f"{name} ({'|'.join(allowed)})" in support_batch._RESUME_SUPPORT, name
+
+
 def test_all_production_requests_have_one_leading_system_message(requests):
     for messages in requests.values():
         _assert_roles(messages)

@@ -7,7 +7,7 @@ from functools import partial
 
 from ..contracts import ContractError
 from . import private
-from .candidate_lifecycle import SELF_SUBJECTS, model_subject
+from .candidate_lifecycle import is_self_subject, model_subject
 from .entry_control import entry_fence, paused_since, sources_paused
 from .evidence_support import using_support
 from .language_resources import prompt_text
@@ -136,7 +136,7 @@ def process_reflection(storage, clock, context, item, *, model, started, budget,
                 public_subject = model_subject(group["subject"], sources)
                 for proposal in proposals:
                     if public_subject != group["subject"] and (
-                        proposal["subject"] == public_subject or proposal["subject"] in SELF_SUBJECTS
+                        proposal["subject"] == public_subject or is_self_subject(proposal["subject"])
                     ):
                         proposal["subject"] = group["subject"]
             else:

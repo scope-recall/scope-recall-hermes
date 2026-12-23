@@ -2940,13 +2940,14 @@ class RetrievalPipeline(RecallChannels):
                     for cand, obj, payload in personal_profile_candidates(
                         tx, working, self.storage_reader, self.clock, gaps
                     )
-                    if _personal_slot_requested(payload, terms)
+                    if _personal_slot_requested(payload, terms) and not _unmatched_auto_claim_condition(obj, working)
                 ]
                 if not extras:
                     extras = [
                         (cand, obj, payload)
                         for cand, obj, payload in personal_preference_reports(tx, working, self.storage_reader, terms)
                         if _personal_slot_requested(payload, terms, partial_value=True)
+                        and not _unmatched_auto_claim_condition(obj, working)
                     ]
             personal = {cand.key: (cand, obj) for cand, obj, _ in extras[:3]}
             preference_topics = {

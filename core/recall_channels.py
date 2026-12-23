@@ -38,7 +38,7 @@ from .recall_policy import (
 )
 from .recall_trace import note_candidate
 from .retrieval import CandidateRef, SearchContext, SearchLimits, optional_json
-from .retrieval_storage import RetrievalStorage, query_document_frequency
+from .retrieval_storage import RetrievalStorage, _english_inflection_expansions, query_document_frequency
 from .source_qualification import _DURABLE_DIRECTIVE, first_person_reference
 from .vector_failure import note_embedding_failure, vector_failure_label
 
@@ -230,6 +230,11 @@ def _matched_statement_terms(question: str, obj: Any) -> tuple[str, ...]:
     matched.update(original for term, original in identifier_variants(hits).items() if term in present)
     for syn_term, original in synonym_expansions(question).items():
         if syn_term in present and original in hits:
+            matched.add(original)
+    requested = hard_identifiers(question)
+    hard_ids = tuple(term for term in hits if requested.intersection(hard_identifiers(term)) or term in requested)
+    for variant, original in _english_inflection_expansions(tuple(hits), hard_ids).items():
+        if variant in present:
             matched.add(original)
     return tuple(sorted(matched))
 

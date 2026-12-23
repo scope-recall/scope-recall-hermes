@@ -652,8 +652,11 @@ def _speaker_principal_ref(context: SearchContext) -> str | None:
     return None
 
 
+_SPEAKER_CLAIM_KINDS = frozenset({"preference", "constraint", "procedure", "decision", "fact"})
+
+
 def _speaker_preference_rows(tx, context: SearchContext, terms: tuple[int, ...], limit: int) -> list:
-    """Match active/proposed preference or constraint claims owned directly by the verified speaker."""
+    """Match active/proposed speaker-owned claims bound directly to the verified speaker."""
     speaker_ref = _speaker_principal_ref(context)
     if speaker_ref is None or not terms:
         return []
@@ -665,13 +668,19 @@ def _speaker_preference_rows(tx, context: SearchContext, terms: tuple[int, ...],
         .execute(
             f"""SELECT c.claim_id, COUNT(DISTINCT p.term_id) AS hits
             FROM claims c CROSS JOIN claim_lexical_postings p ON p.claim_id=c.claim_id
-            WHERE {visibility} AND c.kind IN ('preference','constraint')
+            WHERE {visibility} AND c.kind IN ('preference','constraint','procedure','decision','fact')
               AND c.subject=? AND p.term_id IN ({ids})
             GROUP BY c.claim_id ORDER BY hits DESC, c.claim_id LIMIT ?""",
             (*parameters, speaker_ref, cap),
         )
         .fetchall()
     )
+
+
+def _claim_inflections(tx, query: str, needles: tuple[str, ...]) -> dict[str, str]:
+    requested = hard_identifiers(query) | compound_code_identifiers(query)
+    hard_ids = tuple(term for term in needles if requested.intersection(hard_identifiers(term)) or term in requested)
+    return _discriminating_synonyms(tx, _english_inflection_expansions(needles, hard_ids), needles)
 
 
 def _claim_rows(tx, context: SearchContext, needles: tuple[str, ...], limit: int = -1) -> list:
@@ -683,8 +692,9 @@ def _claim_rows(tx, context: SearchContext, needles: tuple[str, ...], limit: int
     """
     # Spellings expand the index probe without adding requirements to the original question.
     needed = 1 if len(needles) == 1 else 2
-    variants = identifier_variants(needles)
-    needles = (*needles, *variants)
+    spellings = identifier_variants(needles)
+    variants = {**_claim_inflections(tx, context.query, needles), **spellings}
+    needles = tuple(dict.fromkeys((*needles, *variants)))
     present, names = _claim_term_counts(tx._check(), needles)
     terms = tuple(term for term, _ in present)
     rows = _complex_claim_rows(tx, context, needles)
@@ -692,7 +702,7 @@ def _claim_rows(tx, context: SearchContext, needles: tuple[str, ...], limit: int
         rows.extend(
             _subject_claim_rows(tx, context, terms, simple=True)
             if limit < 0
-            else _simple_claim_rows(tx, context, present, needed, limit, _claim_spelling_scores(names, variants))
+            else _simple_claim_rows(tx, context, present, needed, limit, _claim_spelling_scores(names, spellings))
         )
     by_id = {row["claim_id"]: row for row in rows}
     for row in _speaker_preference_rows(tx, context, terms, limit):
@@ -1160,7 +1170,10 @@ class RetrievalStorage(RetrievalHydration):
         speaker_ref = _speaker_principal_ref(context)
         needles = tuple(sorted(terms))
         spellings = identifier_variants(needles)
-        lookup = terms.union(spellings)
+        inflections = _claim_inflections(tx, context.query, needles)
+        expansions = {**inflections, **spellings}
+        literal_lookup = terms.union(spellings)
+        lookup = terms.union(expansions)
         originals = frozenset(spellings.values())
         rows = _claim_rows(tx, context, needles, limit)
         instant = context.as_of or context.now
@@ -1180,23 +1193,25 @@ class RetrievalStorage(RetrievalHydration):
                 statement = claim_embedding_text(chosen.payload)
             except ContractError:
                 continue
-            found = lookup.intersection(lexical_terms(statement))
-            hits = frozenset(spellings.get(term, term) for term in found)
             proposed = chosen.state == "proposed"
+            active_lookup = literal_lookup if proposed else lookup
+            found = active_lookup.intersection(lexical_terms(statement))
+            mapping = spellings if proposed else expansions
+            hits = frozenset(mapping.get(term, term) for term in found)
             if (
                 speaker_ref is not None
                 and chosen.payload.get("subject") == speaker_ref
-                and chosen.payload.get("kind") in {"preference", "constraint"}
+                and chosen.payload.get("kind") in _SPEAKER_CLAIM_KINDS
             ):
                 pred_terms = {
                     term for term in lexical_terms(str(chosen.payload.get("predicate") or "")) if len(term) > 1
                 }
-                covered = len(pred_terms & lookup) / len(pred_terms) if pred_terms else 0.0
+                covered = len(pred_terms & active_lookup) / len(pred_terms) if pred_terms else 0.0
                 if len(hits) < 2 or not _claim_answers(len(hits), covered, len(terms), proposed=proposed):
                     continue
             else:
                 subject = {term for term in lexical_terms(str(chosen.payload.get("subject") or "")) if len(term) > 1}
-                covered = len(subject & lookup) / len(subject) if subject else 0.0
+                covered = len(subject & active_lookup) / len(subject) if subject else 0.0
                 if not _claim_answers(len(hits), covered, len(terms), proposed=proposed):
                     continue
             rank_key = (

@@ -186,3 +186,23 @@ def test_empty_result_does_not_relax_required_fields_or_reference_validation(app
     fallback = decode_consolidation_result(json.dumps(fallback), (source,))
     with pytest.raises(ContractError):
         core.records.accept_consolidation(ctx, {**fallback, "source_refs": ["ref@revision"]}, scope_id="TEST-scope")
+
+
+def test_prompt_schema_compacts_boilerplate_and_preserves_prefix_stability(app):
+    from scope_recall.core.language_resources import model_consolidation_schema
+
+    core, ctx = app
+    plain = capture(core, ctx, "TEST-项目配色使用深灰。", key="TEST-compact/plain")
+    plain_messages = consolidation_messages((plain,))
+    plain_schema = json.loads(plain_messages[0]["content"].split("Schema: ", 1)[1])
+    Draft202012Validator.check_schema(plain_schema)
+    assert "reference_proposals" in plain_schema["properties"]
+    assert plain_schema["additionalProperties"] is False
+    assert "maxLength" not in json.dumps(plain_schema)
+    full_bytes = len(json.dumps(model_consolidation_schema(), ensure_ascii=False, separators=(",", ":")).encode())
+    compact_bytes = len(json.dumps(plain_schema, ensure_ascii=False, separators=(",", ":")).encode())
+    assert compact_bytes < full_bytes - 1200
+
+    with_artifact = capture(core, ctx, "TEST-参考 artifact-1@1 的配色。", key="TEST-compact/artifact")
+    art_messages = consolidation_messages((with_artifact,))
+    assert art_messages[0]["content"] == plain_messages[0]["content"]

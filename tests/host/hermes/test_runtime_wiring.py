@@ -90,6 +90,17 @@ def test_in_process_credentials_follow_the_active_hermes_profile(tmp_path, monke
         host.close()
 
 
+def test_hermes_scope_empty_never_falls_back_to_ambient_environment(tmp_path, monkeypatch):
+    from scope_recall.adapters import runtime_wiring
+
+    monkeypatch.setenv("SCOPE_RECALL_TEST_CHAT_KEY", "TEST-other-profile")
+    secret = Mock(return_value=None)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", SimpleNamespace(get_secret=secret))
+    getter = runtime_wiring._host_credential_getter("hermes")
+    assert getter("SCOPE_RECALL_TEST_CHAT_KEY") is None
+    assert secret.call_count == 1
+
+
 def test_hermes_scope_errors_never_fall_back_to_other_profile_environment(tmp_path, monkeypatch):
     host, _, secret = _scoped_runtime(tmp_path, monkeypatch)
     secret.side_effect = RuntimeError("TEST-unscoped-profile")
@@ -297,6 +308,31 @@ def test_idle_after_warm_starts_another(warm_binding, monkeypatch):
     provider.initialize("TEST-warm-again", **kwargs)
     provider._binding._warm_thread.join(timeout=2)
     assert calls == [8.0, 8.0]
+
+
+@pytest.mark.parametrize("profile_value", ["TEST-active-profile", ""])
+def test_warm_query_thread_keeps_caller_context(warm_binding, monkeypatch, profile_value):
+    from contextvars import ContextVar
+
+    from scope_recall.runtime.instance import RuntimeInstance
+
+    provider, kwargs = warm_binding
+    seen = []
+    done = threading.Event()
+    profile = ContextVar("TEST-warm-profile", default="TEST-unscoped")
+    token = profile.set(profile_value)
+
+    def warm(_runtime, seconds):
+        seen.append((profile.get(), seconds))
+        done.set()
+
+    monkeypatch.setattr(RuntimeInstance, "warm_query_embedding", warm)
+    try:
+        provider.initialize("TEST-warm", **kwargs)
+        assert done.wait(2)
+        assert seen == [(profile_value, 8.0)]
+    finally:
+        profile.reset(token)
 
 
 def test_warm_error_does_not_change_diagnostics(warm_binding, monkeypatch, caplog):

@@ -98,6 +98,16 @@ def claim_snapshot(tx, clock, key, *, writable=False):
         time=version.recorded_from,
         scope=version.scope_id,
     )
+    if kind == "fact":
+        item["claim"] = dict(
+            kind=version.payload["kind"],
+            subject=version.payload["subject"],
+            predicate=version.payload["predicate"],
+            conditions=version.payload["conditions"],
+            statement_kind=version.payload["statement_kind"],
+            valid_from=version.valid_from,
+            valid_to=version.valid_to,
+        )
     fence: dict[str, Any] = dict(heads=heads, latest=latest)
     if version.payload["kind"] == "decision":
         fence["adoption_bindings"] = [
@@ -231,10 +241,10 @@ def decide_fact(tx, clock, key, decision, selection):
     head = tx.claims.version(ref, revision)
     if head.reason != PENDING:
         raise ContractError("VERSION_CONFLICT", "review_state")
-    if structure_contains_secret_like_text(head.payload):
-        raise ContractError("INPUT_INVALID", "plaintext_secret_rejected")
     result: dict[str, Any] = {}
     if decision == "approve":
+        if structure_contains_secret_like_text(head.payload):
+            raise ContractError("INPUT_INVALID", "plaintext_secret_rejected")
         history = tx.claims.versions(ref)
         held = select_effective(history, clock.utc_now())
         if denial_verdict(head.payload, held, tx.claims.roots(evidence_refs(head.payload)), history)[0]:

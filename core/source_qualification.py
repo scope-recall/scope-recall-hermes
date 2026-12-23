@@ -125,21 +125,32 @@ _SAYS = (
     rf"(?i:{_STATEMENT}|不|没|别|我|你|他|她|喜欢|偏好|讨厌"
     r"|\b(?:i|my|me|we|our|you|he|she|they|not|never|no|prefer|like|love|hate|want|need)\b|n['’]t\b)"
 )
-#: A line that opens with another speaker's name (``_SPEAKER_NAME``) and a colon before a sentence (``_SAYS``), on it or
-#: on the next line (``张三：TEST-project 配色换成银色``, ``NameOne (PM): the CI is GitLab``,
-#: ``NameOne: I prefer blue``),
-#: after a list marker, a ``[10:32]`` or in Markdown emphasis.  The writer's own ``我：``, a heading or a correction of
-#: theirs (``更正：``, ``Update:``, ``刚才写错了：``), a head that is a phrase (``库里只有这一句：``), a log's line
-#: (``INFO: …``) and a key before its value (``status: …``, ``Region: us-east-1``) give no one else's words.
+#: A line opening with another speaker's name and a colon before a sentence, on it or the next line.
 _SPEAKER_LINE = re.compile(
     r"(?:^|(?<=\n))[^\S\n]*(?:(?:[-*+•]|\d+[.)、])[^\S\n]+)?(?:\[[^\]\n]{0,24}\][^\S\n]*)?(?:\*\*|__)?"
-    rf"{_SPEAKER_NAME}(?:\*\*|__)?[：:](?!//)(?=[^\n]*?{_SAYS}|[^\S\n]*\n[^\n]*?{_SAYS})"
+    rf"{_SPEAKER_NAME}(?:\*\*|__)?[：:](?!//)(?:\*\*|__)?(?=[^\n]*?{_SAYS}|[^\S\n]*\n[^\n]*?{_SAYS})"
 )
-#: Someone else's words, or an example, around a first person: a speaker other than the writer
-#: (``_SAID_BY_ANOTHER``, and ``NameOne writes``, ``NameOne hears``), a quoted first person in double, CJK or single
-#: quotes (an apostrophe inside a word, ``I'm``, opens no quote), and an example (``比如``, ``for example``); and a
-#: first person after a speaker's label (``_after_a_label``).  The speaker's own framing (``_OWN_FRAMING``) is no one
-#: else's words.
+FORWARDED_HEADER = re.compile(
+    r"^\s*[- ]*(?:(?:以下|下面)(?:是)?)?"
+    r"(?:转发|转述|转贴|(?:引用|粘贴)(?:原文|内容|消息|如下|自|[:：])|(?:forwarded|quoted|pasted)\b)"
+    r"[^。！？.!?\n]*\n",
+    re.I,
+)
+_BLANK_LINE = re.compile(r"\n[ \t]*\n")
+_TRANSCRIPT_HEADER = re.compile(
+    r"(?:^|(?<=\n))[^\S\n]*(?:(?:[-*+•]|\d+[.)、])[^\S\n]+)?(?:"
+    r"\[[^\]\n]{1,24}\][^\S\n]*(?:\*\*|__)?[^\s:：][^\n:：]{0,40}(?:\*\*|__)?[：:](?!//)"
+    r"|@[\w.-]{1,24}(?:[^\S\n]*[(（][^()（）\n]{1,24}[)）])?[：:]"
+    r"|(?:\*\*|__)?[^\s:：*_<>][^\n:：()（）]{0,24}[^\S\n]*[(（][^()（）\n]{1,24}[)）](?:\*\*|__)?[：:](?!//)"
+    r"|<[A-Za-z0-9_.-]{1,24}>(?:\s|$))"
+)
+_TURN_HEADER_LINE = re.compile(
+    r"(?:^|(?<=\n))[^\S\n]*(?:(?:[-*+•]|\d+[.)、])[^\S\n]+)?(?:\*\*|__)?"
+    r"(?!我[：:]|I[：:])(?:[A-Za-z][A-Za-z0-9_.-]{0,19}(?: [A-Za-z][A-Za-z0-9_.-]{0,19}){0,2}"
+    r"|[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,6})"
+    r"(?:\*\*|__)?[：:](?!//)(?:\*\*|__)?[^\S\n]*(?=\n)"
+)
+#: Someone else's words or an example around a first person, outside the speaker's own framing.
 _REPORTED_SELF = re.compile(
     r"(?:他说|她说|他们说|客户说|同事说|朋友说|引用|原文|比如|例如|举例|譬如)|"
     + _SAID_BY_ANOTHER.pattern
@@ -149,12 +160,7 @@ _REPORTED_SELF = re.compile(
     r"|(?:^|[\s:：,，])['‘][^'’\n]{0,256}(?:\bI\b|\bmy\b|我)",
     re.I,
 )
-#: A line opening with a speaker's label: a short head ending in a colon (``儿子：``, ``NameOne:``,
-#: ``NameOne (10:32):``,
-#: ``From NameOne on Monday:``), a chat log's ``<nameone>``, a ``[10:32]`` before either, after a list marker, on a
-#: quoted line or in Markdown emphasis (``**NameOne:**``).  Any such head counts, the owner's own ``Update:`` too:
-#: telling a speaker's name from a heading is not this rule's to try.  A head that begins with the first person
-#: (``我说：``, ``I think:``) is no label, nor is a URL's scheme.
+#: A line opening with a short speaker label ending in a colon or angle-bracket handle.
 _SPEAKER_LABEL = re.compile(
     r"(?:^|[\n。！？!?；;])[^\S\n]*(?:(?:[-*+•]|\d+[.)、])[^\S\n]+)?"
     r"(?:\[[^\]\n]{0,24}\][^\S\n]*)?(?:\*\*|__|\*|_)?"
@@ -220,14 +226,17 @@ _ENGLISH_FACT = re.compile(
     _ENGLISH_HEAD + r"I\s+(?:am|(?:(?:do\s+not|don[’']t|never|no\s+longer)\s+)?(?:have|live|work))\b", re.I
 )
 _CJK_CHAR = re.compile(r"[\u3400-\u9fff]")
-_SENTENCE_BREAK = re.compile(r"[;；。!?！？\n]")
+_SENTENCE_BREAK = re.compile(r"[;；。!?！？\n]|(?<=\.)(?=\s)")
+_NOUN_SCRIPT = re.compile(r"[\u30a1-\u30fa\u30fc\u3005\u3400-\u9fff]")
+_DURABLE_ADVERB = (
+    r"(?:以后|今后|从现在起|长期|始终|一直|每次|每当|默认|平时|通常|惯例|"
+    r"\b(?:from now on|long[- ]term|always|every time|whenever|by default|usually|generally)\b)"
+)
 _DURABLE_DIRECTIVE = re.compile(
-    r"以后|今后|从现在起|长期|始终|一直|每次|每当|默认|平时|通常|惯例|"
-    r"(?:当|在)[^。！？!?;；\n]{1,80}时|"
-    r"\b(?:from now on|long[- ]term|always|every time|whenever|by default|usually|generally|"
-    r"when\s+[^.;!?\n]{1,80})\b",
+    rf"{_DURABLE_ADVERB}|(?:当|在)[^。！？!?;；\n]{{1,80}}时|\bwhen\s+[^.;!?\n]{{1,80}}\b",
     re.I,
 )
+_LEADING_DURABLE_ADVERB = re.compile(rf"^(?:{_DURABLE_ADVERB}[\s,，、]*)+", re.I)
 _DIRECT_REQUEST = re.compile(
     r"(?:请|帮我|麻烦|给我)[^。！？!?;；\n]{0,80}"
     r"(?:写|生成|创建|检查|分析|修改|整理|发送|打开|运行|执行|部署|翻译|总结|回答|做)|"
@@ -270,16 +279,22 @@ def _everyday_self_report(content, left, occurrence):
 
 def _iter_pasted_tags(text: str):
     """Yield ``(start, end, closing)`` spans for host ``<pasted_content>`` / ``<pasted-text>`` tags."""
-    folded = text.lower()
-    pos = 0
-    while (lt := folded.find("<", pos)) != -1:
+    pos, n = 0, len(text)
+    while (lt := text.find("<", pos)) != -1:
         after = lt + 1
-        closing = folded.startswith("/", after)
+        closing = text.startswith("/", after)
         name_at = after + 1 if closing else after
-        matched = next((name for name in _PASTED_TAG_NAMES if folded.startswith(name, name_at)), None)
+        matched = next(
+            (
+                name
+                for name in _PASTED_TAG_NAMES
+                if (seg := text[name_at : name_at + len(name)]).isascii() and seg.lower() == name
+            ),
+            None,
+        )
         if matched is not None:
             tail = name_at + len(matched)
-            boundary = tail == len(folded) or not (folded[tail].isalnum() or folded[tail] == "_")
+            boundary = tail == n or not (text[tail].isalnum() or text[tail] == "_")
             gt = text.find(">", tail)
             nl = text.find("\n", tail)
             if boundary and gt != -1 and (nl == -1 or gt < nl):
@@ -443,16 +458,9 @@ def _opening_quote(text: str, at: int) -> bool:
 
 
 def _scan_quotes(text: str, *, through: int | None = None) -> tuple[list[tuple[int, int]], list[tuple[str, int]]]:
-    """The outermost spans of ``text`` between quotation marks, each from the mark that opens it to the one that
-    closes it.  A mark closes the innermost quotation it can close, so one nested in another ends inside it
-    (‘Orchard runs on ‘production’ port 8443’), and what opened inside a quotation that closes is closed with it.
-    Marks may run across lines.  A straight double mark closes the one it opened; a
-    straight single mark opens after a space or an opening mark (``_SINGLE_OPENS_AFTER``) and closes before a space,
-    punctuation or the end (``_SINGLE_CLOSES_BEFORE``).  An apostrophe (``_apostrophe``) is no mark.  Open quotations
-    are returned separately so capture and recall read nesting and apostrophes by the same rules.  ``through`` stops
-    the scan at a position while keeping the rest of the text available to disambiguate a plural possessive."""
+    """Return outermost quoted spans and still-open marks while skipping apostrophes."""
     spans: list[tuple[int, int]] = []
-    opened: list[tuple[str, int]] = []  # the mark that closes each open quotation, and where it opened
+    opened: list[tuple[str, int]] = []
     for at, char in enumerate(text[:through]):
         closes = next((depth for depth in range(len(opened) - 1, -1, -1) if opened[depth][0] == char), None)
         opening = opened[closes][1] if closes is not None else None
@@ -471,17 +479,7 @@ def _scan_quotes(text: str, *, through: int | None = None) -> tuple[list[tuple[i
 
 
 def _reported(span: str, context: str) -> bool:
-    """Whether a quoted span reports someone's words, rather than set off a term of the writer's own.  A clause does:
-    it holds a clause's punctuation (``_CLAUSE_PUNCTUATION``), a statement verb (``_QUOTED_STATEMENT``), or several
-    words (``_QUOTED_WORD``), or an action beside its time (``_QUOTED_TIME_CLAUSE``).  A source introducing it
-    (``_QUOTE_INTRODUCER``) also marks a multiword or Chinese
-    clause, regardless of capitals or spacing.  That introducer is the verb or source at the end of the clause, so the
-    称 of 名称 introduces nothing.  Explicit naming (``_QUOTE_NAMING``) keeps a name; without an
-    introduction, capitalised words can name a thing (Blue Ocean, New York City, Release 2).  A reported
-    line says that a thing holds ("Lantern staging database port: 7012", “部署区域 eu-central-1”,
-    ‘Orchard runs on port 8443’), and the writer does not say
-    so.  One word, a name, an identifier or a value ('Orchard', “果园计划”, "eu-west-1") is the writer's own text:
-    the marks set off what it names, and reading it out would leave their own statement without what it is about."""
+    """Whether a quoted span reports someone else's clause rather than naming a term, identifier, or value."""
     if _CLAUSE_PUNCTUATION.search(span):
         return True
     if _QUOTE_NAMING.search(context):
@@ -527,28 +525,98 @@ def _pasted_at(content: str, position: int) -> bool:
     return quoted_at(content, position) or _SPEAKER_LABEL.search(_outside_fences(content[:position])[1]) is not None
 
 
+def _span_fenced_or_blockquoted(span_text: str) -> bool:
+    """Detect fenced, host-pasted, or blockquoted spans without matching inline quotes or headings."""
+    return (
+        FENCE.search(span_text) is not None
+        or any(True for _ in _iter_pasted_tags(span_text))
+        or any(line.lstrip().startswith(">") for line in span_text.splitlines())
+    )
+
+
+def _span_wholly_quoted(span_text: str) -> bool:
+    stripped = span_text.strip()
+    if len(stripped) < 2 or stripped[0] not in _CLOSING_MARK:
+        return False
+    spans, opened = _scan_quotes(stripped)
+    return not opened and spans == [(0, len(stripped))]
+
+
 def _span_self_enclosed_or_pasted(span_text: str) -> bool:
     """Detect fenced, host-pasted, blockquoted, speaker-labelled or wholly quoted spans without first-person tokens."""
-    if FENCE.search(span_text) is not None or any(True for _ in _iter_pasted_tags(span_text)):
+    return (
+        _span_fenced_or_blockquoted(span_text)
+        or _span_wholly_quoted(span_text)
+        or _SPEAKER_LABEL.match(span_text.strip()) is not None
+    )
+
+
+def in_fenced_or_blockquoted_text(
+    content: str, quote: str, *, start: int | None = None, end: int | None = None
+) -> bool:
+    """Whether ``quote`` lies inside a fenced code block, host paste tag, or Markdown blockquote."""
+    at = start if start is not None else content.find(quote) if quote else -1
+    if at < 0:
+        return False
+    before = content[:at]
+    line = before[before.rfind("\n") + 1 :]
+    return (
+        _outside_fences(before)[0]
+        or line.lstrip().startswith(">")
+        or _span_fenced_or_blockquoted(content[at : (end if end is not None else at + len(quote))])
+    )
+
+
+_SINGLE_TITLE_WORD_HEADER = re.compile(r"^\s*(?:[-*+•]|\d+[.)、])?\s*(?:\*\*|__)?[A-Z][a-z]+(?:\*\*|__)?:\s*\n")
+
+
+def in_transcript_speaker_block(content: str, start: int, end: int) -> bool:
+    """Whether a span sits inside a forwarded/transcript speaker block in its current paragraph."""
+    if start < 0:
+        return False
+    para_start = max((m.end() for m in _BLANK_LINE.finditer(content, 0, start)), default=0)
+    para_before = _outside_fences(content[para_start:start])[1]
+    para_span = _outside_fences(content[para_start:end])[1]
+    line_start = content.rfind("\n", para_start, start) + 1
+    if (
+        FORWARDED_HEADER.match(para_before) is not None
+        or _TRANSCRIPT_HEADER.search(para_span) is not None
+        or _SPEAKER_LINE.search(_outside_fences(content[line_start:end])[1]) is not None
+        or (_SPEAKER_LINE.search(para_span) is not None and not _SINGLE_TITLE_WORD_HEADER.match(para_span))
+    ):
         return True
-    if any(line.lstrip().startswith(">") for line in span_text.splitlines()):
-        return True
-    stripped = span_text.strip()
-    if _SPEAKER_LABEL.match(stripped) is not None:
-        return True
-    return len(stripped) >= 2 and stripped[0] in _CLOSING_MARK and stripped[-1] == _CLOSING_MARK[stripped[0]]
+    return (
+        _TURN_HEADER_LINE.search(para_before) is not None
+        and len(_TURN_HEADER_LINE.findall(_outside_fences(content)[1])) >= 2
+    )
+
+
+def lines_naming_speaker(content: str, start: int, *, limit: int = 200) -> tuple[str, ...]:
+    """The lines above ``start`` that may say whose words stand there, in reading order.
+
+    These are the message's own forwarding line, the nearest line of the same paragraph that opens like a label, and
+    the line opening a fence that is still open. A name, a heading and a key before its value share that shape, so the
+    lines are for a reader to weigh and settle nothing by themselves.
+    """
+    before = content[:start]
+    fenced, outside = _outside_fences(before)
+    forwarded = FORWARDED_HEADER.match(before)
+    found = [forwarded.group().strip()] if forwarded is not None else []
+    outside = outside.rstrip() if fenced else outside
+    paragraph = outside[max((blank.end() for blank in _BLANK_LINE.finditer(outside)), default=0) :]
+    if labels := [label.start() for label in _SPEAKER_LABEL.finditer(paragraph)]:
+        found.append(paragraph[labels[-1] :].lstrip("\n。！？!?；; \t").split("\n", 1)[0].strip())
+    if fenced:
+        found.extend([opening.group().strip() for opening in FENCE.finditer(before)][-1:])
+    return tuple(dict.fromkeys(line[:limit] for line in found if line))
 
 
 def in_pasted_text(content: str, quote: str, *, start: int | None = None, end: int | None = None) -> bool:
-    """Whether a first person in the quoted words stands in text the owner pasted rather than said, judged in the
-    whole message: after a line opening with a speaker's label (``_SPEAKER_LABEL``), inside a fenced block, inside a
-    quotation still open across lines, or on a quoted line (``> ...``).  A claim's evidence is read in a context
-    narrowed to the quote's sentence, which leaves all of these out (``NameOne:`` ... ``My preference is blue.``), and a
-    quote may hold a fence's opening line itself."""
+    """Whether a cited span stands in pasted, fenced, blockquoted, speaker-labelled, or open-quoted text."""
     at = start if start is not None else content.rfind(quote) if quote else -1
-    stop = end if end is not None else at + len(quote)
     if at < 0:
         return False
+    stop = end if end is not None else at + len(quote)
     persons = [match.start() for match in _FIRST_PERSON.finditer(content, at, stop)]
     if not persons:
         return _pasted_at(content, at) or _span_self_enclosed_or_pasted(content[at:stop])
@@ -556,36 +624,22 @@ def in_pasted_text(content: str, quote: str, *, start: int | None = None, end: i
 
 
 def _after_a_label(content: str) -> bool:
-    """Whether a first person stands after a line opening with a speaker's label (``_SPEAKER_LABEL``): a pasted
-    transcript is someone else's words, and the owner's own labelled notes (``Update: … I …``) are refused with it.
-    The first label and the first person after it, each found in one pass: one pattern spanning both read a long
-    log again from every label."""
+    """Whether a first-person token follows a speaker label line."""
     label = _SPEAKER_LABEL.search(content)
     return label is not None and _FIRST_PERSON.search(content, label.end()) is not None
 
 
+_OPENING_PREFERENCE = re.compile(r"^\s*(?:(?:平时|通常|一向|向来|更)\s*)?(?:习惯|偏好)(?:使用|选择|用(?!法))[ \t]*")
+
+
 def _match_opening_preference_end(content: str) -> int | None:
     """Return value offset for a subjectless leading Chinese preference clause, or ``None``."""
-    idx = len(content) - len(content.lstrip())
-    for adverb in ("平时", "通常", "一向", "向来", "更"):
-        if content.startswith(adverb, idx):
-            idx += len(adverb)
-            while idx < len(content) and content[idx].isspace():
-                idx += 1
-            break
-    verb = next((candidate for candidate in ("习惯", "偏好") if content.startswith(candidate, idx)), None)
-    if verb is None:
-        return None
-    idx += len(verb)
-    if content.startswith(("使用", "选择"), idx):
-        idx += 2
-    elif content.startswith("用", idx) and not content.startswith("用法", idx):
-        idx += 1
-    else:
-        return None
-    while idx < len(content) and content[idx] in " \t":
-        idx += 1
-    return idx
+    matched = _OPENING_PREFERENCE.match(content)
+    return matched.end() if matched is not None else None
+
+
+def _clause_left(text: str, pos: int, pattern: re.Pattern[str] = CLAUSE_BREAK) -> int:
+    return max((m.end() for m in pattern.finditer(text, 0, pos)), default=0)
 
 
 def _opening_preference_value(content, value_text, bounds: tuple[int, int]) -> bool:
@@ -617,8 +671,7 @@ def self_report_bound(content, value_text, *, kind=None, opening_evidence: tuple
     if opening_evidence is not None:
         return kind == "preference" and _opening_preference_value(content, value_text, opening_evidence)
     for occurrence in literal_spans(content, value_text):
-        before = list(CLAUSE_BREAK.finditer(content, 0, occurrence.start()))
-        left = before[-1].end() if before else 0
+        left = _clause_left(content, occurrence.start())
         if _everyday_self_report(content, left, occurrence):
             return True
         # Include the value: a faithful negative value may itself contain the
@@ -653,27 +706,40 @@ def _condition_text(text):
     return matched.group(1).strip() if matched else text
 
 
-def condition_supports_value(content, condition, value_text):
-    """Require a proposed condition beside the value it is said to govern.
+def _norm_lines(text: str) -> str:
+    return "\n".join(" ".join(unicodedata.normalize("NFC", line).split()) for line in text.splitlines())
 
-    Merely finding a condition in one sentence and a value in another does not
-    establish their relationship. Commas remain inside the assertion so common
-    forms such as ``写小说时，我偏好详细`` stay representable.
-    """
+
+def _condition_candidates(condition: str) -> tuple[str, ...]:
+    normalized = " ".join(unicodedata.normalize("NFC", condition).split())
+    return tuple(dict.fromkeys((normalized, _condition_text(normalized))))
+
+
+def is_single_sentence(text: str) -> bool:
+    """Whether ``text`` contains no internal sentence or semicolon boundary."""
+    stripped = text.strip().rstrip("。！？!?.；;")
+    return bool(stripped) and _SENTENCE_BREAK.search(stripped) is None
+
+
+def condition_in_sentence(sentence, condition):
+    """Return whether a proposed condition (or its unwrapped wording) appears literally in one sentence."""
+    if any(type(value) is not str or not value.strip() for value in (sentence, condition)):
+        return False
+    normalized = _norm_lines(sentence)
+    return any(candidate and bound_literal(normalized, candidate) for candidate in _condition_candidates(condition))
+
+
+def condition_supports_value(content, condition, value_text):
+    """Require a proposed condition beside the value it is said to govern."""
     if any(type(value) is not str or not value.strip() for value in (content, condition, value_text)):
         return False
-    normalized_content = "\n".join(
-        " ".join(unicodedata.normalize("NFC", line).split()) for line in content.splitlines()
-    )
-    normalized_condition = " ".join(unicodedata.normalize("NFC", condition).split())
+    normalized_content = _norm_lines(content)
     normalized_value = " ".join(unicodedata.normalize("NFC", value_text).split())
-    candidates = tuple(dict.fromkeys((normalized_condition, _condition_text(normalized_condition))))
+    candidates = _condition_candidates(condition)
     for occurrence in literal_spans(normalized_content, normalized_value):
-        before = list(_SENTENCE_BREAK.finditer(normalized_content, 0, occurrence.start()))
-        left = before[-1].end() if before else 0
+        left = _clause_left(normalized_content, occurrence.start(), _SENTENCE_BREAK)
         after = _SENTENCE_BREAK.search(normalized_content, occurrence.end())
-        right = after.start() if after else len(normalized_content)
-        assertion = normalized_content[left:right]
+        assertion = normalized_content[left : after.start() if after else len(normalized_content)]
         if any(candidate and bound_literal(assertion, candidate) for candidate in candidates):
             return True
     return False
@@ -711,13 +777,40 @@ def first_person_reference(content):
     return re.search(r"(?:\b(?:I|me|my|mine|myself)\b|我|我的|本人)", content, re.I) is not None
 
 
-def conditions_match(conditions, context_text):
-    """Match explicit present conditions without inventing scope or identity.
+def without_topic_particle(text: str) -> str:
+    """``text`` without the particle that makes a Japanese phrase the topic of its sentence."""
+    stripped = text.strip()
+    return next((stripped[: -len(p)] for p in ("には", "では", "は") if stripped.endswith(p)), stripped)
 
-    Only whitespace/NFC and the syntactic wrappers 当X时 / X时 / when X
-    are normalized. Relative dates/tasks require provenance unavailable to
-    this text-only helper and therefore never activate background context.
+
+def _ends_inside_compound(context: str, phrase: str) -> bool:
+    """Whether every mention in ``context`` continues the noun ``phrase`` ends with, and so names something else.
+
+    A particle closed the phrase where it was stated. Kanji or katakana straight after it here build a longer noun
+    (``本番環境`` in ``本番環境以外``), as identifier characters do for ``blue`` in ``blue.txt``.
     """
+    mentions = literal_spans(context, phrase) if _NOUN_SCRIPT.match(phrase[-1]) else ()
+    ends = [mention.end() for mention in mentions]
+    return bool(ends) and all(_NOUN_SCRIPT.match(context, end) for end in ends)
+
+
+def matched_condition_span(context: str, condition: str) -> str | None:
+    """Return the matched condition span in ``context``, unwrapping Japanese topic particles or durable adverbs."""
+    text = _condition_text(condition)
+    if not text:
+        return None
+    candidates = [text]
+    bare = without_topic_particle(text)
+    if bare != text and len(bare) >= 4 and not _ends_inside_compound(context, bare):
+        candidates.append(bare)
+    stripped = _condition_text(_LEADING_DURABLE_ADVERB.sub("", condition.strip()))
+    if len(stripped) >= 4 and stripped not in candidates:
+        candidates.append(stripped)
+    return next((c for c in candidates if preserves_qualifiers(context, c, polarity_only=True)), None)
+
+
+def conditions_match(conditions, context_text):
+    """Match explicit present conditions without inventing scope or relative-time provenance."""
     if not conditions:
         return True
     if not isinstance(conditions, (list, tuple)) or type(context_text) is not str:
@@ -728,18 +821,13 @@ def conditions_match(conditions, context_text):
     for condition in conditions:
         if type(condition) is not str or not condition.strip() or RELATIVE_SCOPE.search(condition):
             return False
-        text = _condition_text(condition)
-        if not text or not preserves_qualifiers(context, text, polarity_only=True):
+        text = matched_condition_span(context, condition)
+        if not text:
             return False
-        # Asking for help after asserting a task does not make that task
-        # hypothetical. Only a question in the condition's own clause blocks
-        # applicability ("写小说吗"), not "写小说，能帮我润色吗".
         for occurrence in literal_spans(context, text):
-            before = list(CLAUSE_BREAK.finditer(context, 0, occurrence.start()))
-            left = before[-1].end() if before else 0
+            left = _clause_left(context, occurrence.start())
             after = CLAUSE_BREAK.search(context, occurrence.end())
-            right = after.end() if after else len(context)
-            if AUTHORITY_QUESTION.search(context[left:right]):
+            if AUTHORITY_QUESTION.search(context[left : after.end() if after else len(context)]):
                 return False
     return True
 
@@ -755,10 +843,16 @@ def preserves_qualifiers(content, text, *, conditions=(), polarity_only=False):
     occurrences = literal_spans(content, text)
     for occurrence in occurrences:
         at, end = occurrence.span()
-        before = list(CLAUSE_BREAK.finditer(content, 0, at))
-        left = before[-1].end() if before else 0
-        after = CLAUSE_BREAK.search(content, end)
-        right = after.start() if after else len(content)
+        left = _clause_left(content, at)
+        quoted_tail = content[at:end].rstrip(" \t\r\"“”’'")
+        if quoted_tail and (
+            quoted_tail[-1] in "，,;；。!?！？\n"
+            or (quoted_tail[-1] == "." and (end >= len(content) or content[end].isspace()))
+        ):
+            right = end
+        else:
+            after = CLAUSE_BREAK.search(content, end)
+            right = after.start() if after else len(content)
         # Explicit conditions retain their own negation (e.g. 未授权). They do
         # not justify dropping a separate prohibition from the asserted value.
         covered = [

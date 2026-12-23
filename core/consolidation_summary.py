@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from copy import deepcopy
 
 from ..contracts import ContractError, claim_evidence_span_limit, validate_payload
 from .evidence_quote import QuoteAnchors, resolve_fragment_summaries
@@ -187,6 +188,26 @@ def validate_fragment(tx, value, fence, content):
     return dropped
 
 
+def preview_final_resumes(tx, work_id: int, value, chunk, content: str) -> list:
+    """Preview the merged resume proposals that ``stage_fragment`` will publish on the final chunk page."""
+    if not 0 <= chunk.start < chunk.end <= len(content) or chunk.total != len(content):
+        return []
+    seeds = resume_seed(tx, work_id)
+    page = content[chunk.start : chunk.end]
+    draft = {
+        "resume_proposals": deepcopy(list(value.get("resume_proposals") or ())),
+        "reference_proposals": [],
+    }
+    resolve_fragment_summaries(draft, page, seeds)
+    current_resumes = [p for p in draft["resume_proposals"] if _ungrounded(p, seeds, page) is None]
+    prior_resumes: list = []
+    for row in tx._check().execute(
+        "SELECT proposals_json FROM consolidation_fragments WHERE work_id=? ORDER BY start_offset", (work_id,)
+    ):
+        prior_resumes.extend(json.loads(row[0]).get("resume_proposals") or ())
+    return _merge_resumes([*prior_resumes, *current_resumes], [])
+
+
 def _ungrounded(proposal, seeds, page):
     """The field of the first part of a resume proposal the page does not ground, or None."""
     if proposal["goal"] not in seeds and proposal["goal"]["text"] not in page:
@@ -311,6 +332,7 @@ _UNSUPPORTED_SUMMARY_FIELDS = {
             "resume_authority",
             "resume_text_support",
             "resume_qualifier_omitted",
+            "resume_support_input_budget",
             "next_step_authority",
             "next_step_support",
             "next_step_qualifier_omitted",

@@ -9,13 +9,22 @@ from datetime import datetime
 from ..contracts import ContractError, utc_timestamp, verified_human_principal_ref
 from . import lineage
 from .background_context import (
+    _IMPLICIT_CONDITION_QUESTION,
     _conditions_apply,
+    _is_polar_body,
+    _positive_condition_question_remainder,
     _subject_visible_to_current_principal,
     _task_windows,
     profile_owner,
 )
 from .claim_storage import parse_source_ref
-from .claims import canonical_time, pasted_claim_evidence, states_a_value, uncertain_turn_outcome
+from .claims import (
+    STATED_VALUE_KINDS,
+    canonical_time,
+    pasted_claim_evidence,
+    states_a_value,
+    uncertain_turn_outcome,
+)
 from .entity_names import eligible_entity_name
 from .events import lexical_terms
 from .recall_budget import RerankedCandidate
@@ -23,6 +32,7 @@ from .recall_confirmation import same_source_session
 from .recall_gatekeeper import scrub_for_external_gatekeeper
 from .recall_needs import _asserted, _question_names, _resumes, statement_text
 from .recall_policy import (
+    _without_closing,
     asked_terms,
     asks_without_answering,
     ends_asking,
@@ -40,16 +50,20 @@ from .retrieval_storage import RetrievalStorage
 from .source_qualification import (
     AUTHORITY_QUESTION,
     CONDITIONAL,
+    RELATIVE_SCOPE,
     SENTENCE_BREAK,
     attributed_to_another,
     bound_literal,
     first_person_reference,
     is_transient_request,
     self_report_bound,
+    without_topic_particle,
 )
 from .visibility import allowed
 
 _DIRECT_EVENT_ORIGINS = frozenset({"human_direct", "external_document"})
+_RULE_CLAIM_KINDS = frozenset({"preference", "constraint", "procedure"})
+_CONDITIONAL_AUTO_KINDS = STATED_VALUE_KINDS | {"procedure"}
 
 _BARE_ACTION_REQUEST = re.compile(
     r"(?:^\s*(?:请|帮我|替我|给我|麻烦)(?:只读)?(?:查|看|核对|确认|检索|检查|测试|定位|找)(?:一?下|一?查|一?看)?)"
@@ -93,8 +107,6 @@ _DENIAL_CONTRAST = re.compile(
     re.I,
 )
 
-_IMPLICIT_CONDITION_QUESTION = re.compile(r"(?:时|的时候)\s*(?:能不能|能否|可不可以|是否可以)")
-
 _PERSONAL_REPORT = re.compile(
     r"喜欢|偏好|习惯|爱好|过敏|不吃|不喝|讨厌|受不了|我的要求|我的约束|"
     r"\b(?:I\s+(?:(?:really|always|usually|often|never|sometimes)\s+)*(?:prefer|like|dislike|enjoy|love|hate)"
@@ -111,8 +123,8 @@ def _english_stem(word: str) -> str:
         return f"{word[:-3]}y"
     for suffix in ("ing", "ed", "es", "er", "s"):
         if len(word) - len(suffix) >= 4 and word.endswith(suffix):
-            base = word[: -len(suffix)]
-            return base[:-1] if len(base) >= 5 and base.endswith("e") else base
+            word = word[: -len(suffix)]
+            break
     return word[:-1] if len(word) >= 5 and word.endswith("e") else word
 
 
@@ -130,24 +142,60 @@ def _said_within(obj: RetrievedObject, windows: tuple[tuple[str, str], ...]) -> 
 
 
 def _event_occurred_epoch(obj: RetrievedObject) -> float | None:
-    stamp = dict(obj.metadata).get("occurred_at")
-    if not stamp:
-        return None
     try:
-        return datetime.fromisoformat(utc_timestamp(stamp)).timestamp()
+        return (
+            datetime.fromisoformat(utc_timestamp(stamp)).timestamp()
+            if (stamp := dict(obj.metadata).get("occurred_at"))
+            else None
+        )
     except ContractError:
         return None
 
 
+def _rule_question_matches_conditions(payload: dict, context: SearchContext) -> bool:
+    """Allow direct positive questions about a conditional claim while blocking polar or historical queries."""
+    if _asks_for_assistant(context.query) or asks_what_was_said(context.query) or not _ranks_current_values(context):
+        return False
+    remainder = _positive_condition_question_remainder(payload.get("conditions"), context.query)
+    if not remainder:
+        return False
+    body = _without_closing(remainder).strip()
+    non_rel = RELATIVE_SCOPE.sub(" ", body).strip()
+    rem_terms = set(asked_terms(non_rel))
+    slot_requested = _personal_slot_requested(payload, rem_terms, partial_value=True)
+    has_content = (
+        slot_requested
+        or bool(rem_terms)
+        or (bool(re.search(r"[\u3040-\u30ff]", non_rel)) and len(re.findall(r"[^\W_\d]", non_rel)) >= 3)
+    )
+    polar = _is_polar_body(context.query, body)
+    subj = payload.get("subject")
+    if not has_content or polar or not _subject_visible_to_current_principal(subj, context):
+        return False
+    if slot_requested:
+        return True
+    return _personal_query(context, context.query, allow_implicit=True, remainder=non_rel) and (
+        payload.get("kind") in _RULE_CLAIM_KINDS
+        or _owns_preference(payload, context)
+        or _personal_slot_requested(payload, _personal_topic_terms(non_rel))
+    )
+
+
 def _unmatched_auto_claim_condition(obj: RetrievedObject, context: SearchContext) -> bool:
-    """Whether an ambient preference/constraint claim carries explicit conditions that do not match."""
-    if not (context.automatic_injection and obj.kind == "claim" and context.scope is None):
+    """Whether an ambient conditional claim carries explicit conditions that do not match the current turn."""
+    if not (context.automatic_injection and obj.kind in {"claim", "procedure"} and context.scope is None):
         return False
     payload = optional_json(dict(obj.metadata).get("payload_json")) or optional_json(obj.content)
-    if not isinstance(payload, dict) or payload.get("kind") not in {"preference", "constraint"}:
+    if not isinstance(payload, dict) or payload.get("kind") not in _CONDITIONAL_AUTO_KINDS:
         return False
-    conditions = payload.get("conditions")
-    return isinstance(conditions, list) and bool(conditions) and not _conditions_apply(conditions, context)
+    conds, subj = payload.get("conditions"), payload.get("subject")
+    if not (isinstance(conds, list) and conds):
+        return False
+    # A condition that only makes the subject the topic of its sentence is met wherever the subject is named.
+    conds = [subj if isinstance(c, str) and without_topic_particle(c) == subj else c for c in conds]
+    if _conditions_apply(conds, context):
+        return False
+    return not _rule_question_matches_conditions({**payload, "conditions": conds}, context)
 
 
 def _spoken_body(text: str) -> str:
@@ -160,37 +208,35 @@ def _dialogue_speaker_name(text: str) -> str:
 
 def _dialogue_question_snippet(text: str, query_stems: set[str]) -> str:
     """Extract the interrogative portion of a dialogue turn for Q->A gatekeeper context."""
-    cleaned = " ".join(scrub_for_external_gatekeeper(text).split())
-    if not cleaned:
+    if not (cleaned := " ".join(scrub_for_external_gatekeeper(text).split())):
         return ""
     speaker, body = RetrievalStorage.parse_dialogue_speaker(cleaned)
     prefix = cleaned[: len(cleaned) - len(body)] if speaker else ""
-    body = body.strip()
-    sentences = [part.strip() for part in SENTENCE_BREAK.split(body) if part.strip()]
-    q_indices = [idx for idx, sent in enumerate(sentences) if "?" in sent or "？" in sent]
-    if not q_indices:
+    sentences = [part.strip() for part in SENTENCE_BREAK.split(body.strip()) if part.strip()]
+    if not (q_indices := [i for i, s in enumerate(sentences) if "?" in s or "？" in s]):
         return ""
-    best_idx = max(
-        q_indices,
-        key=lambda idx: (len(query_stems.intersection(_stemmed_terms(lexical_terms(sentences[idx])))), idx),
-    )
+
+    def _overlap(idx: int) -> int:
+        return len(query_stems.intersection(_stemmed_terms(lexical_terms(sentences[idx]))))
+
+    best_idx = max(q_indices, key=lambda idx: (_overlap(idx), idx))
     parts = [sentences[best_idx]]
-    if not query_stems.intersection(_stemmed_terms(lexical_terms(sentences[best_idx]))):
-        context_candidates = [
-            (len(query_stems.intersection(_stemmed_terms(lexical_terms(sentences[i])))), i) for i in range(best_idx)
-        ]
-        best_ctx = max(context_candidates, default=(0, -1))
-        if best_ctx[0] > 0:
-            parts.insert(0, sentences[best_ctx[1]])
+    if (
+        not _overlap(best_idx)
+        and (best_ctx := max(((_overlap(i), i) for i in range(best_idx)), default=(0, -1)))[0] > 0
+    ):
+        parts.insert(0, sentences[best_ctx[1]])
     return f"{prefix}{' '.join(parts)}"[:120].rstrip()
 
 
 def _is_bare_prompt(text: str) -> bool:
     """Whether a short user message only asks or dispatches an action without stating durable facts."""
-    if asks_without_answering(text) or is_transient_request(text):
-        return True
     stripped = text.strip()
-    return 0 < len(stripped) <= 120 and "。" not in stripped[:-1] and bool(_BARE_ACTION_REQUEST.search(stripped))
+    return (
+        asks_without_answering(text)
+        or is_transient_request(text)
+        or (0 < len(stripped) <= 120 and "。" not in stripped[:-1] and bool(_BARE_ACTION_REQUEST.search(stripped)))
+    )
 
 
 def _is_bare_prompt_event(obj: RetrievedObject) -> bool:
@@ -199,23 +245,18 @@ def _is_bare_prompt_event(obj: RetrievedObject) -> bool:
         return False
     if obj.origin == "human_direct":
         return _is_bare_prompt(obj.content)
-    if obj.origin == "external_document":
-        body = _spoken_body(obj.content)
-        stripped = _LEADING_GREETING.sub("", body).strip()
-        return bool(stripped) and asks_without_answering(stripped)
-    return False
+    return (
+        obj.origin == "external_document"
+        and bool(s := _LEADING_GREETING.sub("", _spoken_body(obj.content)).strip())
+        and asks_without_answering(s)
+    )
 
 
 def _needs_preceding_context(obj: RetrievedObject) -> bool:
     """Whether a top conversational event opens anaphorically and may rely on the immediately preceding turn."""
-    if obj.kind != "event" or obj.origin not in _DIRECT_EVENT_ORIGINS:
+    if obj.kind != "event" or obj.origin not in _DIRECT_EVENT_ORIGINS or not (b := _spoken_body(obj.content)):
         return False
-    body = _spoken_body(obj.content)
-    if not body:
-        return False
-    if _ANAPHORIC_OPENER.match(body) is not None:
-        return True
-    return len(body) <= 180 and _ANAPHORIC_PRONOUN.search(body) is not None
+    return _ANAPHORIC_OPENER.match(b) is not None or (len(b) <= 180 and _ANAPHORIC_PRONOUN.search(b) is not None)
 
 
 def _seeks_turn_reply(text: str) -> bool:
@@ -244,39 +285,34 @@ def _ranks_current_values(working: SearchContext) -> bool:
 
 def _named_subjects(payload: dict) -> tuple[str, ...]:
     names = payload.get("entity_names")
+    raw = (payload.get("subject"), *(names if isinstance(names, list) else ()))
     return tuple(
-        unicodedata.normalize("NFKC", name).casefold()
-        for name in (payload.get("subject"), *(names if isinstance(names, list) else ()))
-        if isinstance(name, str) and eligible_entity_name(name)
+        unicodedata.normalize("NFKC", n).casefold() for n in raw if isinstance(n, str) and eligible_entity_name(n)
     )
 
 
 def _entity_attribute_terms(question: str) -> set[str]:
     """Return non-name asked terms when ``question`` targets named entities alongside a specific attribute."""
-    names = _question_names(question)
-    if not names:
+    if not (names := _question_names(question)):
         return set()
-    name_terms = {term for name in names for term in lexical_terms(name)}
-    asked = set(asked_terms(question)) or set(meaningful_query_terms(question))
-    return asked - name_terms
+    return (set(asked_terms(question)) or set(meaningful_query_terms(question))) - {
+        t for n in names for t in lexical_terms(n)
+    }
 
 
 def _claim_matches_attribute(obj: RetrievedObject, matched: set[str], attr_terms: set[str]) -> bool:
     """Prevent entity-only claim matches from acting as anchors when the question asks a specific attribute."""
     if not attr_terms:
         return bool(matched)
-    stemmed_attr = _stemmed_terms(attr_terms)
-    if stemmed_attr.intersection(_stemmed_terms(matched)):
-        return True
-    return bool(stemmed_attr.intersection(_stemmed_terms(lexical_terms(statement_text(obj)))))
+    sa = _stemmed_terms(attr_terms)
+    return bool(
+        sa.intersection(_stemmed_terms(matched)) or sa.intersection(_stemmed_terms(lexical_terms(statement_text(obj))))
+    )
 
 
 def _is_unasserted_raw_event(obj: RetrievedObject) -> bool:
     """Identify cross-session raw human events that only suppose, quote, or deny a fact."""
-    if obj.kind != "event" or obj.origin != "human_direct":
-        return False
-    text = obj.content.strip()
-    if not text:
+    if obj.kind != "event" or obj.origin != "human_direct" or not (text := obj.content.strip()):
         return False
     if (
         attributed_to_another(text)
@@ -296,15 +332,15 @@ def _comparable_fact_version(version, names: set[str], terms: set[str], *, model
         return None
     payload = version.payload
     value = payload.get("value_text")
+    ok_state = version.state == "active" or (
+        version.state == "proposed" and version.reason in {"different_source_principal", "fact_entailment_unproved"}
+    )
     if (
-        payload.get("conditions")
+        not ok_state
+        or payload.get("conditions")
         or not names.intersection(_named_subjects(payload))
         or not isinstance(value, str)
         or (model_off and not terms.intersection(meaningful_text_terms(payload.get("predicate", ""))))
-    ):
-        return None
-    if version.state != "active" and not (
-        version.state == "proposed" and version.reason in {"different_source_principal", "fact_entailment_unproved"}
     ):
         return None
     return value
@@ -315,18 +351,20 @@ def _slot_report_claim_entries(tx, pool, working, same_session, names, terms, *,
     entries = {}
     for cand, obj in pool:
         if (
-            obj.kind != "claim"
-            or obj.origin != "human_direct"
-            or cand.key in same_session
-            or cand.source in {"exact_ref", "recent_raw"}
-            or not allowed(tx, "claim", obj.ref, automatic=working.automatic_injection)
+            obj.kind == "claim"
+            and obj.origin == "human_direct"
+            and cand.key not in same_session
+            and cand.source not in {"exact_ref", "recent_raw"}
+            and allowed(tx, "claim", obj.ref, automatic=working.automatic_injection)
+            and (stamp := _report_timestamp(dict(obj.metadata).get("occurred_at")))
+            and (
+                val := _comparable_fact_version(
+                    tx.claims.version(obj.ref, obj.revision), names, terms, model_off=model_off
+                )
+            )
+            is not None
         ):
-            continue
-        stamp = _report_timestamp(dict(obj.metadata).get("occurred_at"))
-        version = tx.claims.version(obj.ref, obj.revision)
-        value = _comparable_fact_version(version, names, terms, model_off=model_off) if stamp else None
-        if stamp and value is not None:
-            entries[cand.key] = (obj.ref, stamp, value)
+            entries[cand.key] = (obj.ref, stamp, val)
     return entries
 
 
@@ -342,25 +380,24 @@ def _single_event_slot(
     model_off: bool,
 ) -> tuple[str, int, str] | None:
     """Resolve the unique comparable claim slot supported by one human event, or None."""
+    src_scope = (source.scope_id, source.project_id, source.branch_id)
     slots: dict[str, tuple[int, str]] = {}
-    for ref, revision in linked_claims:
+    for ref, rev in linked_claims:
         if not allowed(tx, "claim", ref, automatic=automatic):
             continue
-        version = tx.claims.version(ref, revision)
-        value = _comparable_fact_version(version, names, terms, model_off=model_off)
-        if value is None or version is None:
-            continue
-        if (source.scope_id, source.project_id, source.branch_id) != (
-            version.scope_id,
-            version.project_id,
-            version.branch_id,
-        ) or not bound_literal(obj.content, value):
-            continue
-        slots[ref] = (revision, value)
+        ver = tx.claims.version(ref, rev)
+        val = _comparable_fact_version(ver, names, terms, model_off=model_off)
+        if (
+            val is not None
+            and ver is not None
+            and src_scope == (ver.scope_id, ver.project_id, ver.branch_id)
+            and bound_literal(obj.content, val)
+        ):
+            slots[ref] = (rev, val)
     if len(slots) != 1:
         return None
-    ref, (revision, value) = next(iter(slots.items()))
-    return ref, revision, value
+    ref, (rev, val) = next(iter(slots.items()))
+    return ref, rev, val
 
 
 def _current_slot_reports(tx, pool, working, same_session, *, model_off: bool) -> dict:
@@ -368,8 +405,7 @@ def _current_slot_reports(tx, pool, working, same_session, *, model_off: bool) -
     names = {name.casefold() for name in _question_names(working.query)}
     if not names or not _ranks_current_values(working) or working.focus_refs or _asks_for_assistant(working.query):
         return {}
-    review = {cand.key: obj for cand, obj in pool}
-    terms = set(meaningful_query_terms(working.query))
+    review, terms = {cand.key: obj for cand, obj in pool}, set(meaningful_query_terms(working.query))
     reports = _slot_report_claim_entries(tx, pool, working, same_session, names, terms, model_off=model_off)
     events = [
         obj
@@ -380,16 +416,17 @@ def _current_slot_reports(tx, pool, working, same_session, *, model_off: bool) -
         and cand.key not in same_session
         and cand.source not in {"exact_ref", "recent_raw"}
         and names.intersection(lexical_terms(obj.content))
-        and not _is_bare_prompt(obj.content)
-        and not CONDITIONAL.match(obj.content.lstrip())
-        and not uncertain_turn_outcome(obj.content)
+        and not (
+            _is_bare_prompt(obj.content)
+            or CONDITIONAL.match(obj.content.lstrip())
+            or uncertain_turn_outcome(obj.content)
+        )
     ]
     if not events or (len(events) < 2 and not reports):
         return {}
     support = lineage.supported_claims(tx._check(), [(obj.ref, obj.revision) for obj in events])
     for obj in events:
-        stamp = _report_timestamp(dict(obj.metadata).get("occurred_at"))
-        source = tx.source(obj.ref, obj.revision)
+        stamp, source = _report_timestamp(dict(obj.metadata).get("occurred_at")), tx.source(obj.ref, obj.revision)
         if not stamp or source is None or not verified_human_principal_ref(source.event.get("source_principal")):
             continue
         slot = _single_event_slot(
@@ -404,13 +441,16 @@ def _current_slot_reports(tx, pool, working, same_session, *, model_off: bool) -
         )
         if slot is None:
             continue
-        ref, revision, value = slot
-        evidence = (ref, stamp, value)
-        reports[("event", obj.ref, obj.revision)] = evidence
-        key = ("claim", ref, revision)
-        claim = review.get(key)
-        if claim is not None and claim.evidence_refs == (f"{obj.ref}@{obj.revision}",) and key not in same_session:
-            reports[key] = evidence
+        ref, rev, val = slot
+        ev = (ref, stamp, val)
+        reports[("event", obj.ref, obj.revision)] = ev
+        key = ("claim", ref, rev)
+        if (
+            (claim := review.get(key)) is not None
+            and claim.evidence_refs == (f"{obj.ref}@{obj.revision}",)
+            and key not in same_session
+        ):
+            reports[key] = ev
     return reports
 
 
@@ -427,25 +467,23 @@ def _order_current_reports(ranked, reports, verdict, backend, *, model_free: boo
     direct = backend == "off" or (model_free and backend in {None, "clue_fallback"})
     if not reports or (not direct and backend != "local_onnx"):
         return ranked
-    approved = set(verdict.kept_keys) if verdict is not None else set()
-    groups: dict[str, list] = {}
-    for position, (candidate, _) in enumerate(ranked):
-        report = reports.get(candidate.key)
-        scored = isinstance(candidate, RerankedCandidate) and candidate.rerank_score is not None
-        if report and (direct or (scored and candidate.key in approved)):
-            groups.setdefault(report[0], []).append((position, candidate, report))
-    ranked = list(ranked)
-    duplicates: set[str] = set()
+    approved, groups = (set(verdict.kept_keys) if verdict is not None else set()), {}
+    for pos, (cand, _) in enumerate(ranked):
+        report = reports.get(cand.key)
+        scored = isinstance(cand, RerankedCandidate) and cand.rerank_score is not None
+        if report and (direct or (scored and cand.key in approved)):
+            groups.setdefault(report[0], []).append((pos, cand, report))
+    ranked, duplicates = list(ranked), set()
     for group in groups.values():
         first, older, (_, old_time, old_value) = group[0]
         last, newer, (_, new_time, new_value) = max(group, key=lambda item: (item[2][1], item[1].kind == "event"))
-        if new_time <= old_time or new_value == old_value:
-            continue
-        if not direct and abs(older.rerank_score - newer.rerank_score) > 0.12:
+        if (
+            new_time <= old_time
+            or new_value == old_value
+            or (not direct and abs(older.rerank_score - newer.rerank_score) > 0.12)
+        ):
             continue
         ranked[first], ranked[last] = ranked[last], ranked[first]
-        # The packet puts a claim ahead of its raw duplicate. Keep the older
-        # assertion once, behind the newer independent source.
         if older.kind == "claim":
             duplicates.update(ranked[last][1].evidence_refs)
     return [pair for pair in ranked if pair[0].kind != "event" or f"{pair[0].ref}@{pair[0].revision}" not in duplicates]
@@ -453,33 +491,30 @@ def _order_current_reports(ranked, reports, verdict, backend, *, model_free: boo
 
 def _owns_preference(payload: dict, working: SearchContext) -> bool:
     """Allow a bound personal subject or a rule explicitly scoped to the current project."""
-    subject = payload.get("subject")
-    if not _subject_visible_to_current_principal(subject, working):
-        return False
-    return isinstance(subject, str) and (
-        subject.startswith("principal:human:") or subject == working.trusted_context.project_id
+    subj, owner = payload.get("subject"), profile_owner(working.trusted_context)
+    return (
+        isinstance(subj, str)
+        and _subject_visible_to_current_principal(subj, working)
+        and ((owner is not None and subj == owner) or subj == working.trusted_context.project_id)
     )
 
 
 def _personal_slot_requested(payload: dict, terms: set[str], *, partial_value: bool = False) -> bool:
     """Match the requested property or a value offered as a choice in the question."""
-    predicate, value = payload.get("predicate"), payload.get("value_text")
-    if isinstance(predicate, str) and terms.intersection(lexical_terms(predicate)):
+    pred, val = payload.get("predicate"), payload.get("value_text")
+    if isinstance(pred, str) and terms.intersection(lexical_terms(pred)):
         return True
-    value_terms = set(meaningful_text_terms(value)) if isinstance(value, str) else set()
-    return bool(value_terms and (terms.intersection(value_terms) if partial_value else value_terms <= terms))
+    vterms = set(meaningful_text_terms(val)) if isinstance(val, str) else set()
+    return bool(vterms and (terms.intersection(vterms) if partial_value else vterms <= terms))
 
 
 def _personal_topic_terms(question: str) -> set[str]:
     """Expand inflections and short CJK spans for matching a profile's canonical property name."""
     terms = set(asked_terms(question)) - {"me", "my", "mine", "myself", "like", "prefer", "preferred"}
     variants = set(synonym_expansions(question))
-    for term in terms:
-        if term.isascii() and term.isalpha() and len(term) >= 4:
-            variants.update((term + "s", term + "ing"))
-            if term.endswith("s"):
-                variants.add(term[:-1])
-    # A lexical bigram may be separated by one modifier in a short question.
+    for t in terms:
+        if t.isascii() and t.isalpha() and len(t) >= 4:
+            variants.update((t + "s", t + "ing", *([t[:-1]] if t.endswith("s") else ())))
     if len(question) <= 24:
         variants.update(
             a + c
@@ -489,17 +524,22 @@ def _personal_topic_terms(question: str) -> set[str]:
     return terms | variants
 
 
-def _personal_query(working: SearchContext, question: str, *, allow_implicit: bool = False) -> bool:
+def _personal_query(
+    working: SearchContext, question: str, *, allow_implicit: bool = False, remainder: str | None = None
+) -> bool:
     """Use the verified profile for a personal question with no named external target or past scope."""
+    entity_text = question if remainder is None else remainder
     return (
         working.mode in {"auto", "current"}
         and _ranks_current_values(working)
         and not working.focus_refs
         and profile_owner(working.trusted_context) is not None
-        and not _question_names(question)
-        and not hard_identifiers(question)
-        and not _asks_for_assistant(question)
-        and not asks_what_was_said(question)
+        and not (
+            _question_names(entity_text)
+            or hard_identifiers(entity_text)
+            or _asks_for_assistant(question)
+            or asks_what_was_said(question)
+        )
         and asks_without_answering(question)
         and (
             first_person_reference(question)
@@ -518,39 +558,40 @@ def _points_to(candidate: CandidateRef, working: SearchContext) -> bool:
 
 def _personal_report(text: str) -> bool:
     """Recognize self-reports while allowing first-person accounts of ordinary project work."""
-    if not first_person_reference(text):
-        return False
-    return _PERSONAL_REPORT.search(text) is not None or any(
-        self_report_bound(clause, clause, kind="fact")
-        for part in re.split(r"[。！？.!?;\n]+", text)
-        if (clause := part.strip())
+    return first_person_reference(text) and (
+        _PERSONAL_REPORT.search(text) is not None
+        or any(
+            self_report_bound(cl, cl, kind="fact")
+            for part in re.split(r"[。！？.!?;\n]+", text)
+            if (cl := part.strip())
+        )
     )
 
 
 def _preference_report_topic(obj, payload, terms, working) -> str:
     """Supply an independently nominated property as context for an indirect personal report."""
-    predicate, conditions = payload.get("predicate"), payload.get("conditions")
+    pred, conds = payload.get("predicate"), payload.get("conditions")
     if (
         obj.kind != "event"
-        or not isinstance(predicate, str)
-        or not terms.intersection(lexical_terms(predicate))
+        or not isinstance(pred, str)
+        or not terms.intersection(lexical_terms(pred))
         or _PERSONAL_REPORT.search(obj.content)
-        or (conditions and not _conditions_apply(conditions, working))
+        or (conds and not _conditions_apply(conds, working))
     ):
         return ""
-    return scrub_for_external_gatekeeper(predicate).strip()[:96]
+    return scrub_for_external_gatekeeper(pred).strip()[:96]
 
 
 def _foreign_preference_source(tx, obj, working, owner, *, personal_question: bool) -> bool:
     """Apply speaker ownership to a raw turn as well as to its derived preference."""
-    source = tx.source(obj.ref, obj.revision)
-    if source is None:
+    if (source := tx.source(obj.ref, obj.revision)) is None:
         return False
     speaker = verified_human_principal_ref(source.event.get("source_principal"))
     if speaker is not None and speaker == owner:
         return False
     if speaker is not None and (personal_question or _personal_report(obj.content)):
         return True
+    # With no verified identity on either side no other owner is known, so the scope stays the boundary.
     if speaker is None and owner is None:
         return False
     links = tx.remembered(
@@ -558,9 +599,9 @@ def _foreign_preference_source(tx, obj, working, owner, *, personal_question: bo
         lambda: lineage.supported_claims(tx._check(), ((obj.ref, obj.revision),)).get((obj.ref, obj.revision), ()),
     )
     return any(
-        version.payload.get("kind") in {"preference", "constraint"} and not _owns_preference(version.payload, working)
-        for ref, revision in links
-        if (version := tx.claims.version(ref, revision)) is not None
+        v.payload.get("kind") in _RULE_CLAIM_KINDS and not _owns_preference(v.payload, working)
+        for ref, rev in links
+        if (v := tx.claims.version(ref, rev)) is not None
     )
 
 
@@ -568,7 +609,7 @@ def _unbound_episode_matches(tx, candidate, obj, working) -> bool:
     """Bind projectless task evidence to the exact session or requested task series."""
     trusted = working.trusted_context
     if obj.evidence_refs and all(
-        same_source_session(tx.source(*parse_source_ref(ref)), trusted) for ref in obj.evidence_refs
+        same_source_session(tx.source(*parse_source_ref(r)), trusted) for r in obj.evidence_refs
     ):
         return True
     if not trusted.task_anchor:
@@ -580,28 +621,59 @@ def _unbound_episode_matches(tx, candidate, obj, working) -> bool:
     return (candidate.ref, candidate.revision) in anchored
 
 
+def _owns_domain_constraint(tx, obj: RetrievedObject, payload: dict, working: SearchContext) -> bool:
+    """Allow a named-subject constraint owned by the current speaker or bound project."""
+    subj = payload.get("subject")
+    if (
+        payload.get("kind") not in _RULE_CLAIM_KINDS
+        or not isinstance(subj, str)
+        or subj.startswith("principal:")
+        or not _subject_visible_to_current_principal(subj, working)
+    ):
+        return False
+    speakers = {
+        s
+        for ref in obj.evidence_refs
+        if (src := tx.source(*parse_source_ref(ref)))
+        and src.event.get("origin") == "human_direct"
+        and (s := verified_human_principal_ref(src.event.get("source_principal")))
+    }
+    owner, project_id = profile_owner(working.trusted_context), working.trusted_context.project_id
+    return (owner is not None and speakers == {owner}) or (
+        not speakers
+        and project_id is not None
+        and (ver := tx.claims.version(obj.ref, obj.revision)) is not None
+        and ver.project_id == project_id
+    )
+
+
 def _eligible_automatic_pairs(tx, pairs, working, question):
     """Keep the same ownership and episode boundary for model review and packet release."""
     if not working.automatic_injection:
         return pairs
-    owner = profile_owner(working.trusted_context)
-    personal_question = _personal_query(working, question)
+    owner, personal_q = profile_owner(working.trusted_context), _personal_query(working, question)
 
-    def admitted(candidate, obj):
-        if _points_to(candidate, working):
+    def admitted(cand, obj):
+        if _points_to(cand, working):
             return True
-        if obj.kind == "claim":
-            payload = optional_json(obj.content)
+        if obj.kind in {"claim", "procedure"}:
+            p = optional_json(obj.content)
+            if not isinstance(p, dict):
+                return True
+            if not _subject_visible_to_current_principal(p.get("subject"), working):
+                return False
             return (
-                not isinstance(payload, dict)
-                or payload.get("kind") not in {"preference", "constraint"}
-                or _owns_preference(payload, working)
+                p.get("kind") not in _RULE_CLAIM_KINDS
+                or _owns_preference(p, working)
+                or _owns_domain_constraint(tx, obj, p, working)
             )
         if obj.kind == "event" and obj.origin == "human_direct":
-            return not _foreign_preference_source(tx, obj, working, owner, personal_question=personal_question)
-        if obj.kind == "episode" and working.trusted_context.project_id is None:
-            return _unbound_episode_matches(tx, candidate, obj, working)
-        return True
+            return not _foreign_preference_source(tx, obj, working, owner, personal_question=personal_q)
+        return (
+            _unbound_episode_matches(tx, cand, obj, working)
+            if obj.kind == "episode" and working.trusted_context.project_id is None
+            else True
+        )
 
     eligible = [pair for pair in pairs if admitted(*pair)]
     note_removed(pairs, eligible, "auto_ownership_or_task")
@@ -610,54 +682,19 @@ def _eligible_automatic_pairs(tx, pairs, working, question):
 
 def _structured_evidence(obj: RetrievedObject, working: SearchContext) -> bool:
     """Require a live record with accessible evidence before relaxing model admission."""
-    if obj.temporal_status != "current" or not obj.evidence_refs or replacements(obj):
+    if (
+        obj.temporal_status != "current"
+        or not obj.evidence_refs
+        or replacements(obj)
+        or obj.origin == "inductive_observation"
+    ):
         return False
-    if obj.origin == "inductive_observation":
-        return False
-    if obj.kind == "episode":
-        return _resumes(obj)
     return (
-        obj.kind in {"claim", "procedure"}
-        and dict(obj.metadata).get("state") == "active"
-        and not _unmatched_auto_claim_condition(obj, working)
+        _resumes(obj)
+        if obj.kind == "episode"
+        else (
+            obj.kind in {"claim", "procedure"}
+            and dict(obj.metadata).get("state") == "active"
+            and not _unmatched_auto_claim_condition(obj, working)
+        )
     )
-
-
-__all__ = [
-    "_DIRECT_EVENT_ORIGINS",
-    "_asks_for_assistant",
-    "_assistant_reply",
-    "_claim_matches_attribute",
-    "_current_slot_reports",
-    "_dialogue_question_snippet",
-    "_dialogue_speaker_name",
-    "_eligible_automatic_pairs",
-    "_english_stem",
-    "_entity_attribute_terms",
-    "_event_occurred_epoch",
-    "_foreign_preference_source",
-    "_is_ack_stub",
-    "_is_bare_prompt",
-    "_is_bare_prompt_event",
-    "_is_unasserted_raw_event",
-    "_named_subjects",
-    "_needs_preceding_context",
-    "_order_current_reports",
-    "_owns_preference",
-    "_personal_query",
-    "_personal_report",
-    "_personal_slot_requested",
-    "_personal_topic_terms",
-    "_points_to",
-    "_preference_report_topic",
-    "_ranks_current_values",
-    "_report_timestamp",
-    "_said_within",
-    "_seeks_turn_reply",
-    "_slot_report_claim_entries",
-    "_spoken_body",
-    "_stemmed_terms",
-    "_structured_evidence",
-    "_unbound_episode_matches",
-    "_unmatched_auto_claim_condition",
-]

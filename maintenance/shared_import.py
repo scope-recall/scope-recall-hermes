@@ -263,7 +263,7 @@ def _copy_source_postings(conn, src, source_offset: int) -> dict[str, int]:
     cursor = src.execute("SELECT term_id, term FROM lexical_terms")
     while batch := cursor.fetchmany(_CHUNK):
         conn.executemany("INSERT INTO temp.import_terms(old_id, term) VALUES (?,?)", batch)
-    conn.execute("INSERT OR IGNORE INTO lexical_terms(term) SELECT term FROM temp.import_terms")
+    lexical_index.ensure_terms(conn, (row[0] for row in conn.execute("SELECT term FROM temp.import_terms")))
     terms = dict(
         conn.execute("SELECT i.old_id, t.term_id FROM temp.import_terms i JOIN lexical_terms t ON t.term=i.term")
     )

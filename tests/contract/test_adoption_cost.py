@@ -139,5 +139,16 @@ def test_hundred_turn_cost_and_ordinary_decision_survival(app, with_adoptions, r
     assert bound == len(choices)
     assert kept == len(ordinary)
     assert result["retries"] == 2
-    assert len(extra) == 102 + 2 * len(choices)
+    assert Counter(r["turn"] for r in records if r["task"] == "ordinary") == Counter(range(100))
+    assert Counter(r["turn"] for r in records if r["task"] == "locate_adoption") == (
+        Counter(range(100)) + Counter({31: 1, 62: 1})
+    )
+    assert sum(r["task"] == "locate_adoption" for r in records) == 102
+    assert Counter(r["turn"] for r in records if r["task"] == "describe_adoption") == Counter(choices)
+    assert Counter(r["turn"] for r in records if r["task"] == "support") == Counter(choices) + Counter(ordinary)
+    assert Counter(r["turn"] for r in records if r["task"] == "support" and r["turn"] in ordinary) == Counter(ordinary)
+    assert sum(r["task"] == "support" and r["turn"] in ordinary for r in records) == 5
+    assert len(extra) - sum(r["task"] == "support" and r["turn"] in ordinary for r in extra) == 102 + 2 * len(choices)
+    assert len(extra) == 102 + 2 * len(choices) + len(ordinary)
+    assert len(records) == 100 + 102 + 2 * len(choices) + len(ordinary)
     assert result["added_input_tokens"] / result["turns"] < 700

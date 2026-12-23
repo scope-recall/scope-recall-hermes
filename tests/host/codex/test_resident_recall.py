@@ -1543,12 +1543,18 @@ def test_worker_manages_one_process_for_two_hosts_with_separate_grants(entry, mo
     assert local_endpoint.endpoints(entry) == local_endpoint.endpoints(other)
     assert local_endpoint.resident_lock(entry, "workbuddy") == local_endpoint.resident_lock(other, "codex")
     started = []
-    monkeypatch.setattr(local_endpoint, "start_detached", lambda command, cwd: (started.append(command), True)[1])
+    environments = []
+    monkeypatch.setattr(
+        local_endpoint,
+        "start_detached",
+        lambda command, cwd, environment: (started.append(command), environments.append(environment), True)[2],
+    )
     assert store_service.manage(config.to_binding()) == "idle"
     local_endpoint.request_recall(other, "codex")
     assert store_service.manage(config.to_binding()) == "started"
     assert store_service.manage(config.to_binding()) == "recent"
     assert len(started) == 1
+    assert isinstance(environments[0], dict)
     endpoint = local_endpoint.HookEndpoint(entry, "workbuddy", library=True)
     seen = []
     monkeypatch.setattr(

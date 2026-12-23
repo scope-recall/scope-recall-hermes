@@ -98,7 +98,12 @@ print(json.dumps(dict(prefix=str(Path(sys.prefix).resolve()),
 
 def _installed(python: Path) -> dict:
     done = subprocess.run(
-        [str(python), "-I", "-B", "-c", _PROBE], capture_output=True, text=True, encoding="utf-8", timeout=30
+        [str(python), "-I", "-B", "-c", _PROBE],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if done.returncode:
         raise PackageUpgradeError("installed_distribution_unavailable")
@@ -280,6 +285,7 @@ def replace_package(python, wheel, backup, *, source_quiesced=False, uv=None) ->
                 [str(python), "-I", "-B", "-c", "import scope_recall; import scope_recall.maintenance.cli"],
                 capture_output=True,
                 timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if probe.returncode:
                 raise PackageUpgradeError("installed_import_failed")

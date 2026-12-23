@@ -96,6 +96,10 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if args.env_file is not None:
             command += ["--env-file", str(args.env_file)]
+        if args.host == "hermes":
+            from ...runtime.worker_launch import resident_environment
+
+            return 0 if start_detached(command, cwd=endpoints(home), environment=resident_environment()) else 1
         return 0 if start_detached(command, cwd=endpoints(home)) else 1
     configured = args.idle_seconds is None
     from .store_service import library_minutes
@@ -119,44 +123,90 @@ def main(argv: list[str] | None = None) -> int:
         return 0  # another resident server of this entry and client runs
 
 
-def _build_credential_loader(config, env_file: Path) -> Callable[[], dict[str, str]]:
-    """Build a resilient credential loader isolating per-entry runtime-config read failures."""
+def _credential_config_paths(config) -> list[Path]:
+    """The runtime configs whose declared keys the resident may load."""
+    binding = config.to_binding()
+    paths = [config.runtime_config_path]
+    if binding.installation_kind != "shared":
+        return paths
+    from .store_service import resident_entries
 
-    def load_credentials() -> dict[str, str]:
-        merged: dict[str, str] = {}
-        primary_ok = False
+    try:
+        seen = {config.runtime_config_path.resolve()}
+    except OSError:
+        seen = set()
+    for entry_config, _stamp in resident_entries(binding):
         try:
-            merged.update(host_process_credential_environment(config.runtime_config_path, env_file))
+            resolved = entry_config.runtime_config_path.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        paths.append(resolved)
+    return paths
+
+
+def _load_credentials(config, env_file: Path) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    primary_ok = False
+    for rc_path in _credential_config_paths(config):
+        try:
+            merged.update(host_process_credential_environment(rc_path, env_file))
             primary_ok = True
         except (OSError, ValueError):
-            pass
-        if config.to_binding().installation_kind == "shared":
-            from .store_service import resident_entries
+            continue
+    if not primary_ok:
+        raise ValueError("credential_config_unreadable")
+    return merged
 
-            seen = {config.runtime_config_path.resolve()}
-            for entry_config, _stamp in resident_entries(config.to_binding()):
-                try:
-                    rc_path = entry_config.runtime_config_path.resolve()
-                except OSError:
-                    continue
-                if rc_path in seen:
-                    continue
-                seen.add(rc_path)
-                try:
-                    merged.update(host_process_credential_environment(rc_path, env_file))
-                    primary_ok = True
-                except (OSError, ValueError):
-                    continue
-        if not primary_ok:
-            raise ValueError("credential_config_unreadable")
-        return merged
+
+def _build_credential_loader(config, env_file: Path) -> Callable[[], dict[str, str]]:
+    """Build a resilient credential loader for one explicit credential-file path."""
+
+    def load_credentials() -> dict[str, str]:
+        return _load_credentials(config, env_file)
 
     return load_credentials
 
 
+def _build_shared_credential_source(config, home: Path, host: str):
+    from ..credential_sources import CredentialSource, credential_source_stamp, resident_credential_file
+
+    binding = config.to_binding()
+
+    def current_file() -> Path | None:
+        return resident_credential_file(binding, home=home, host=host)
+
+    def load_credentials() -> dict[str, str]:
+        env_file = current_file()
+        if env_file is None:
+            return {}
+        return _load_credentials(config, env_file)
+
+    def stamp() -> object:
+        return credential_source_stamp(binding, current_file())
+
+    return CredentialSource(load_credentials, stamp)
+
+
 def _serve_until_idle(home: Path, host: str, env_file: Path | None, idle: float, *, configured: bool) -> int:
+    from ..credential_sources import is_profile_source
+
     config = load_resident_target(home, host)
-    credentials = _build_credential_loader(config, env_file) if env_file is not None else None
+    binding = config.to_binding()
+    if binding.installation_kind == "shared":
+        # A shared library's operator file is resolved and approved at every refresh.
+        env_file = None
+        credentials = _build_shared_credential_source(config, Path(home), host)
+    elif host == "hermes":
+        # Hermes reads its own dynamically verified credential file; the generic loader would be a second source.
+        env_file = None
+        credentials = None
+    else:
+        if env_file is not None and is_profile_source(binding, env_file, home=home, host=host):
+            env_file = None
+        credentials = _build_credential_loader(config, env_file) if env_file is not None else None
 
     endpoint = serve(
         home,

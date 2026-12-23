@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from evaluate import live_port
 from evaluate import prompt_clauses as clauses
-from scope_recall.core.language_resources import model_consolidation_schema, prompt_text
+from scope_recall.core.language_resources import prompt_consolidation_schema, prompt_text
 from scope_recall.core.worker_consolidation import decode_consolidation_result
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,7 +19,7 @@ NAMES = ("consolidation", "candidate", "fragment", "repair", "support", "merge",
 
 def messages(name, example, clause):
     """Build the same prompt composition used by extraction and support requests."""
-    schema = model_consolidation_schema(
+    schema = prompt_consolidation_schema(
         candidate_kind=example["input"]["candidate"]["kind"] if name == "candidate" else None
     )
     base = prompt_text("consolidation").format(schema=json.dumps(schema, ensure_ascii=False))

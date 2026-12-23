@@ -1,5 +1,35 @@
 # Changelog
 
+## [4.3.0.dev0]
+
+Existing stores on schema `1138` require no migration.
+
+- **Semantic review, condition integrity, and stance verification.** Positioned ordinary claims and episode resume
+  directives now pass through the configured 10-key reviewer (`support`, `action`, `target_ref`, `target_revision`,
+  `attribution`, `polarity`, `scope`, `act`, `timing`, `conditions`) with bounded request batching and a source-free
+  stance pass for stored denials. When a reviewer is configured, transient or malformed review responses fail closed
+  to `proposed` rather than falling back to literal promotion. Grounded condition qualifiers are preserved
+  monotonically without length-ratio caps, Japanese compound topic particles unwrap during automatic condition
+  matching, and negated or postponed requests no longer overwrite active episode goals (#391).
+- **Identifier copy-slip recovery and written calendar dates.** Consolidation recovers proposals whose quoted
+  evidence uniquely matches one batch source when a source identifier is miscopied, retries extraction once when a
+  proposed subject repeats a value or location instead of naming an entity, and checks written calendar dates as
+  complete year/month/day units across year boundaries without substring false matches.
+- **Codex subagent session filtering (#393).** Rollout sessions opened for Codex's internal subagents
+  (`session_meta` `source` containing `subagent`, such as approval reviewers) are skipped across live hooks, remote
+  clients, ledger reconciliation, and `replay-sessions` (reported under `rejected.agent_run`). `docs/manage.md`
+  documents how to inspect and remove previously captured subagent events.
+- **Compaction with orphaned lexical postings (#392).** `compact-store` now counts `lexical_postings` rows whose
+  `term_id` has no `lexical_terms` entry in both `--dry-run` and `--apply`, clearing orphaned postings on rebuilt
+  sources instead of aborting with `tool posting selection changed on the staging copy`.
+- **Principal isolation, polar automatic recall, scoped instructions, and credential boundaries.** Read views and
+  automatic injection require a verified human principal for self-referential claims (existing active claims stored
+  under unverified first-person strings such as `"I"`, `"本人"`, or `"当前用户"` are no longer injected
+  automatically). Automatic recall withholds conditional claims on polar yes/no questions, scope memory instructions
+  accept explicit `allowed_kinds`, Windows background subprocesses run without console window popups, and shared
+  stores no longer implicitly read a Hermes profile's own `.env` as a plugin credential source (bind an explicit
+  `--env-file` in the installation receipt or autostart control file instead).
+
 ## [4.2.4] - 2026-12-16
 
 Existing stores on schema `1138` require no migration.

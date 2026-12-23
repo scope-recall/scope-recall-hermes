@@ -110,9 +110,6 @@
   "core/worker.py": {
    "reportArgumentType": 2
   },
-  "core/worker_candidates.py": {
-   "reportArgumentType": 1
-  },
   "core/worker_outcomes.py": {
    "reportAttributeAccessIssue": 1
   },

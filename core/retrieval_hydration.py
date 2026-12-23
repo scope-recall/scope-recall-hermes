@@ -783,6 +783,8 @@ class RetrievalHydration:
                 "statement_not_asserted",
                 "relative_scope_not_preserved",
                 "evidence_support_unsupported",
+                # It states the opposite of its source, and an injected clue shows the statement without the reason.
+                "negation_not_preserved",
             }
             if context.automatic_injection
             else {

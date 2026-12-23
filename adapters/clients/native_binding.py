@@ -11,6 +11,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
+from scope_recall.contracts import ContractError
 from scope_recall.core.entry_control import refuse_unbound_mutation
 from scope_recall.core.file_lock import advisory_file_lock
 
@@ -191,9 +192,17 @@ def _parent(rows, item, turn, latest):
 @contextmanager
 def request_context(server, ctx, tool, body, context):
     """Consume one actual pre-tool witness before entering the public Core call."""
+    bound = None
     try:
         with _request_context(server, ctx, tool, body, context) as bound:
             yield bound
+    except ContractError:
+        # ContractError subclasses ValueError, so catch it before the handler
+        # below. Once a verified binding exists, its concrete refusal stays
+        # safe to expose; before that, native binding details stay opaque.
+        if bound is not None:
+            raise
+        refuse_unbound_mutation()
     except (OSError, ValueError, TypeError, KeyError, AttributeError, TimeoutError):
         refuse_unbound_mutation()
 

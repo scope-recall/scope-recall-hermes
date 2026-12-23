@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
 from functools import partial
 from typing import Any, Protocol
 
@@ -18,36 +19,43 @@ from ..contracts import (
     _schema_validator,
     _validate_model_item,
     decode_payload,
+    nfkc_letters_and_digits,
     partition_consolidation_items,
     utc_instant,
     validate_payload,
+    verified_human_principal_ref,
 )
 from . import private
 from .admission import is_memory_material
 from .adoption_work import adoption_checkpoint, process_adoption
 from .candidate_evaluations import restore_candidate_identity
+from .candidate_lifecycle import is_self_subject
 from .candidate_tables import ECHO_ORIGINS
 from .claim_storage import parse_source_ref
 from .consolidate import (
     ConsolidationWorkFence,
     RejectedProposal,
+    _filter_kind_policy,
     accept_consolidation,
     candidate_evaluation_messages,
     consolidation_messages,
-    using_memory_instruction,
 )
 from .consolidation_chunks import source_chunk
-from .consolidation_summary import resume_seed
+from .consolidation_summary import preview_final_resumes, resume_seed
+from .entity_names import eligible_entity_name
 from .entry_control import sources_paused, sources_paused_now
 from .episodes import source_origin, source_watermark
 from .evidence_question import DERIVATION_ROOT_ORIGINS, NO_DERIVATION_ROOT_REASON
 from .evidence_quote import QuoteAnchors, align_claim_evidence
-from .evidence_support import using_support
+from .evidence_support import is_nine_key_verdict, using_support
 from .failure_policy import failure_category
+from .memory_instruction import _instruction, instruction_allowed_kinds, latest_instruction, using_memory_instruction
 from .retrieval_hydration import recall_echo
 from .secret_patterns import structure_contains_secret_like_text
-from .semantic_proposals import prepare_publication
+from .semantic_proposals import prepare_publication, resume_verdict_fingerprints
+from .source_qualification import bound_literal
 from .source_records import StoredSource
+from .subject_binding import names_a_thing, repeats_value
 from .worker_outcomes import (
     Outcome,
     budget_left,
@@ -64,6 +72,26 @@ from .worker_outcomes import (
     read_derivation_fence,
     work_result,
 )
+
+
+class _BudgetExhausted(RuntimeError):
+    """The pass already spent its single model call without touching the port again."""
+
+    error_type = "budget_exhausted"
+
+
+def _judge_for(model, name, clock, started, request_end):
+    judge = getattr(model, name, None)
+    if judge is None:
+        return None
+
+    def bounded(*args, **kwargs):
+        if getattr(model, "remaining_calls", None) == 0:
+            raise _BudgetExhausted()
+        return call_model_before_deadline(judge, clock, started, request_end, *args, **kwargs)
+
+    return bounded
+
 
 _PROPOSAL_STAGES = {
     "claim_proposals": "claim",
@@ -373,11 +401,25 @@ def _clean_optional_string_list(container: dict, key: str, *, unique: bool = Fal
         container[key] = list(dict.fromkeys(cleaned)) if unique else cleaned
 
 
+_CLAIM_KINDS = frozenset(
+    {"fact", "preference", "constraint", "decision", "procedure", "intention", "alias", "observation"}
+)
+
+
+def _strip_mismatched_kind_blocks(claim: dict, *, lenient_batch: bool) -> None:
+    """Drop optional or redundant kind-specific dicts attached to another valid claim kind."""
+    kind = claim.get("kind")
+    for kind_field in ("procedure", "intention", "alias"):
+        if kind == kind_field:
+            continue
+        raw_block = claim.get(kind_field)
+        if raw_block in (None, {}) or (lenient_batch and kind in _CLAIM_KINDS and isinstance(raw_block, dict)):
+            claim.pop(kind_field, None)
+
+
 def _undecorate_claim(claim: dict, source_text: dict, *, lenient_batch: bool = False) -> None:
     """Normalize optional transport decoration before checking item shape."""
-    for kind_field in ("procedure", "intention", "alias"):
-        if claim.get("kind") != kind_field and claim.get(kind_field) in (None, {}):
-            claim.pop(kind_field, None)
+    _strip_mismatched_kind_blocks(claim, lenient_batch=lenient_batch)
     if lenient_batch:
         _clean_optional_string_list(claim, "conditions")
         _clean_optional_string_list(claim, "entity_names", unique=True)
@@ -528,6 +570,126 @@ def _normalize_envelope_refs(value: dict, unique_revisions: dict[str, int]) -> N
             _normalize_ref_list(binding.get("evidence_refs"), unique_revisions)
 
 
+def _listed(found: object) -> list:
+    """A list in a decoded answer whose shape is not validated yet; empty for anything else."""
+    return found if isinstance(found, list) else []
+
+
+def _objects(found: object) -> list[dict]:
+    return [item for item in _listed(found) if isinstance(item, dict)]
+
+
+class _MiscopiedReferences:
+    """References in a model's answer that name no source at all.
+
+    An identifier is a long hash the model has to copy, and a slip in copying yields one that belongs to nothing while
+    still holding a long run of what it was copied from.  The model was shown only ``sources``, so text it quotes with
+    such a reference and that stands in exactly one of them names that one.  A reference to a stored source outside
+    ``sources``, or one made up, is no slip and keeps being refused.  ``unresolved`` tells whether a reference that
+    names nothing was left in the answer, ``slipped`` whether one of them was miscopied."""
+
+    #: Two unrelated hashes of 64 hexadecimal digits share a run of eight less than once in a million pairs.
+    _COPIED_RUN = 8
+
+    def __init__(self, sources, is_stored) -> None:
+        self._sources = tuple(sources)
+        self._given = {source.ref for source in self._sources}
+        self._is_stored = is_stored
+        self._known: dict[str, bool] = {}
+        self._anchors: dict[tuple[str, int], QuoteAnchors] = {}
+        self.unresolved = self.slipped = False
+
+    def _leave(self, lost: list) -> None:
+        self.unresolved = True
+        self.slipped = self.slipped or all(map(self._miscopied, lost))
+
+    def _names_nothing(self, ref: object) -> bool:
+        if type(ref) is not str or not ref.strip():
+            return False
+        bare, separator, suffix = ref.rpartition("@")
+        bare = bare if separator and suffix.isdigit() else ref
+        if bare in self._given:
+            return False
+        if bare not in self._known:
+            self._known[bare] = self._is_stored(bare)
+        return not self._known[bare]
+
+    def _miscopied(self, ref: str) -> bool:
+        """Whether a reference that names nothing keeps a long run of an identifier the model was given."""
+        digest = ref.partition("@")[0].rpartition("-")[2]
+        return len(digest) <= 240 and any(
+            SequenceMatcher(None, digest, given.rpartition("-")[2], autojunk=False).find_longest_match().size
+            >= self._COPIED_RUN
+            for given in self._given
+        )
+
+    def _sole_holder(self, refs, quote: object):
+        """The one source given to the model that holds the text quoted with these miscopied references; None when
+        several do, or none, or when one of the references was made up."""
+        if type(quote) is not str or not nfkc_letters_and_digits(quote) or not all(map(self._miscopied, refs)):
+            return None
+        holders = []
+        for source in self._sources:
+            key = (source.ref, source.revision)
+            if key not in self._anchors:
+                self._anchors[key] = QuoteAnchors(source.event["content"])
+            if self._anchors[key].holds(quote):
+                holders.append(source)
+        return holders[0] if len(holders) == 1 else None
+
+    def _replaced(self, refs: object, lost: list, replacement: str) -> list:
+        """``refs`` with each lost reference written as ``replacement``, once."""
+        return list(dict.fromkeys(replacement if ref in lost else ref for ref in _listed(refs)))
+
+    def _restore_item(self, item: dict, text_field: str = "text") -> None:
+        """Point an item's miscopied references at the source its own text stands in."""
+        lost = [ref for ref in _listed(item.get("evidence_refs")) if self._names_nothing(ref)]
+        if not lost:
+            return
+        holder = self._sole_holder(lost, item.get(text_field))
+        if holder is None:
+            self._leave(lost)
+        else:
+            item["evidence_refs"] = self._replaced(item["evidence_refs"], lost, f"{holder.ref}@{holder.revision}")
+
+    def _restore_claim(self, claim: dict) -> None:
+        spans = _objects(claim.get("evidence_spans"))
+        for span in spans:
+            if self._names_nothing(span.get("source_ref")):
+                holder = self._sole_holder([span["source_ref"]], span.get("quote"))
+                if holder is None:
+                    self._leave([span["source_ref"]])
+                else:
+                    span.update(source_ref=holder.ref, source_revision=holder.revision)
+        cited = {(source.ref, source.revision) for source in self._sources} & {
+            (span.get("source_ref"), span.get("source_revision")) for span in spans
+        }
+        for section, field in (("procedure", "counterexample_refs"), ("intention", "state_evidence_refs")):
+            for nested in _objects([claim.get(section)]):
+                lost = [ref for ref in _listed(nested.get(field)) if self._names_nothing(ref)]
+                if not lost:
+                    continue
+                # The state of an intention is what its own evidence says; a counterexample stands elsewhere.
+                if field == "state_evidence_refs" and len(cited) == 1 and all(map(self._miscopied, lost)):
+                    ref, revision = next(iter(cited))
+                    nested[field] = self._replaced(nested[field], lost, f"{ref}@{revision}")
+                else:
+                    self._leave(lost)
+
+    def restore(self, value: dict) -> None:
+        """Correct the references of a decoded answer in place, before its items are validated."""
+        for claim in _objects(value.get("claim_proposals")):
+            self._restore_claim(claim)
+        for resume in _objects(value.get("resume_proposals")):
+            entries = [resume.get("goal")]
+            for field in ("decisions", "verified_progress", "open_items", "blockers"):
+                entries.extend(_listed(resume.get(field)))
+            for item in _objects(entries):
+                self._restore_item(item)
+        for binding in _objects(value.get("reference_proposals")):
+            self._restore_item(binding, "mention")
+
+
 def _valid_versioned_ref(ref: object) -> bool:
     """Whether ``ref`` is a syntactically valid ``id@revision`` reference."""
     if type(ref) is not str:
@@ -638,7 +800,13 @@ def _undecorate_envelope(value: dict, sources, source_text: dict, *, lenient_bat
 
 
 def decode_consolidation_result(
-    raw: str, sources=(), *, rejected_items: list[RejectedProposal] | None = None, episode_ref=None, candidate=None
+    raw: str,
+    sources=(),
+    *,
+    rejected_items: list[RejectedProposal] | None = None,
+    episode_ref=None,
+    candidate=None,
+    miscopied: _MiscopiedReferences | None = None,
 ) -> dict:
     """Decode bounded model JSON and restore request-owned metadata.
 
@@ -646,6 +814,7 @@ def decode_consolidation_result(
     each original index. Candidate evaluation keeps its single-verdict
     contract. Callers asking only for an envelope still get strict shape
     validation. Publication rechecks all accepted evidence against live data.
+    ``miscopied`` settles the references that name no source at all.
     """
     if type(raw) is not str:
         raise ValueError("consolidation_result_not_text")
@@ -657,6 +826,8 @@ def decode_consolidation_result(
         encoded = "\n".join(lines[1:-1]).strip()
     value = decode_payload(encoded)
     _restore_request_fields(value, sources, episode_ref, candidate)
+    if miscopied is not None:
+        miscopied.restore(value)
     source_text = {(s.ref, s.revision): s.event["content"] for s in sources}
     available = {(s.ref, s.revision): s for s in sources}
     # Model batches and single-candidate answers share optional field representations.
@@ -727,6 +898,30 @@ def _keep_model_items(value, collection, stage, malformed, rejected_items):
     return kept
 
 
+def _prune_unevidenced_entity_names(claim: dict) -> bool:
+    """Drop optional entity_names that fail structural eligibility or are absent from cited quotes."""
+    raw = claim.get("entity_names")
+    if not isinstance(raw, list) or not raw:
+        return False
+    spans = claim.get("evidence_spans")
+    quotes = [
+        span["quote"]
+        for span in (spans if isinstance(spans, list) else ())
+        if isinstance(span, dict) and type(span.get("quote")) is str and span["quote"]
+    ]
+    if not quotes:
+        return False
+    kept = [
+        name
+        for name in raw
+        if type(name) is str and eligible_entity_name(name) and any(bound_literal(q, name) for q in quotes)
+    ]
+    if kept == raw:
+        return False
+    claim["entity_names"] = kept
+    return True
+
+
 def _align_model_claim(claim, index, *, available, anchors) -> bool:
     """Locate quotes in the source versions the model actually received."""
     changed = False
@@ -737,6 +932,8 @@ def _align_model_claim(claim, index, *, available, anchors) -> bool:
             if _requote(claim, span, source.event["content"]):
                 changed = True
     align_claim_evidence(claim, available, index=index, anchors=anchors)
+    if _prune_unevidenced_entity_names(claim):
+        changed = True
     return changed
 
 
@@ -915,7 +1112,7 @@ def process_consolidate(
         rootless_source = (
             checkpoint is None and source is not None and source_origin(source) not in DERIVATION_ROOT_ORIGINS
         )
-        instruction = _memory_instruction(tx, source.scope_id) if source is not None else None
+        instruction = latest_instruction(tx, source.scope_id) if source is not None else None
         # The batch is sized with the instruction it will be sent with.
         with using_memory_instruction(instruction):
             read = _read_batch(tx, item, clock, feedback) if checkpoint is None and not rootless_source else None
@@ -936,16 +1133,49 @@ def process_consolidate(
         )
 
 
-def _memory_instruction(tx, scope_id: str) -> str | None:
-    """The scope's latest owner memory instruction, read in the snapshot its batch is read in."""
-    row = (
-        tx._check()
-        .execute(
-            "SELECT text FROM scope_memory_instructions WHERE scope_id=? ORDER BY version DESC LIMIT 1", (scope_id,)
-        )
-        .fetchone()
+def _names_stored_source(storage, context, clock, started, budget, ref: str) -> bool:
+    with storage.read(context, remaining_seconds=budget_left(started, clock, budget)) as tx:
+        return tx.names_source(ref)
+
+
+def _is_bare_value(claim) -> bool:
+    """Whether the subject only repeats the value; an alias may carry one name in both places."""
+    return claim["kind"] != "alias" and repeats_value(claim["subject"], claim["value_text"])
+
+
+def _refused_subject(claims) -> int | None:
+    """The first claim whose subject points at something, opens a clause or repeats the claim's value, instead of
+    naming what the claim is about.
+
+    A label for the current speaker is not one: ``claims.bind_claim_subject`` binds it to a verified person."""
+    return next(
+        (
+            index
+            for index, claim in enumerate(claims)
+            if not is_self_subject(claim["subject"]) and (not names_a_thing(claim["subject"]) or _is_bare_value(claim))
+        ),
+        None,
     )
-    return row[0] if row else None
+
+
+def _give_bare_values_to_their_author(claims, sources) -> None:
+    """Make the author the subject of a claim whose subject still only repeats its value.
+
+    The extraction rules ask for that when a message gives a value and never says what it belongs to; an answer that
+    left out a name the message does give has been asked again before (``_refused_subject``).  Left as it is,
+    the value is part of the fact's identity, and the next value of the same thing can never replace it.  Only words
+    of one verified person can be theirs; the support judge then reads the claim under that subject."""
+    by_key = {(source.ref, source.revision): source for source in sources}
+    for claim in claims:
+        if not _is_bare_value(claim):
+            continue
+        keys = {(span["source_ref"], span["source_revision"]) for span in claim["evidence_spans"]}
+        cited = [by_key[key] for key in keys if key in by_key]
+        if len(cited) != len(keys) or any(source_origin(source) != "human_direct" for source in cited):
+            continue
+        people = {verified_human_principal_ref(source.event.get("source_principal")) for source in cited}
+        if len(people) == 1 and None not in people:
+            claim["subject"] = "current_user"
 
 
 def _process_ordinary(storage, clock, context, item, prepared, *, model, started, budget):
@@ -954,6 +1184,7 @@ def _process_ordinary(storage, clock, context, item, prepared, *, model, started
     The caller binds the scope's memory instruction, so a long source's pages
     are sized with it as well as the batch."""
     read, feedback = prepared
+    allowed_kinds = instruction_allowed_kinds(_instruction.get())
     finish = partial(finalize_work, storage, clock, context, item, started=started, budget=budget)
     # Do not open a write transaction while the read transaction above is
     # still active.  SQLite's reader lock otherwise turns an obsolete source
@@ -997,31 +1228,56 @@ def _process_ordinary(storage, clock, context, item, prepared, *, model, started
     decode_stage = "decode"
     try:
         rejected_items: list[RejectedProposal] = []
-        value = decode_consolidation_result(raw, roots, rejected_items=rejected_items, episode_ref=episode_ref)
+        miscopied = _MiscopiedReferences(roots, partial(_names_stored_source, storage, context, clock, started, budget))
+        value = decode_consolidation_result(
+            raw, roots, rejected_items=rejected_items, episode_ref=episode_ref, miscopied=miscopied
+        )
         retryable = [
             rejected
             for rejected in rejected_items
-            if not rejected.field.endswith(
+            if miscopied.unresolved
+            or not rejected.field.endswith(
                 (".source_ref", ".quote", "evidence_refs", "counterexample_refs", "state_evidence_refs")
             )
         ]
-        if chunk is None and retryable and not any(value[field] for field in _PROPOSAL_STAGES):
+        value, policy_rejected = _filter_kind_policy(value, allowed_kinds)
+        rejected_items.extend(policy_rejected)
+        # What was quoted with a miscopied reference is asked for once more even beside items that were kept.
+        first_answer = chunk is None and feedback is None
+        lost = first_answer and miscopied.slipped
+        if chunk is None and retryable and (lost or not any(value[field] for field in _PROPOSAL_STAGES)):
             first = retryable[0]
-            # Derived proposals retain their diagnostic stage even when the whole answer needs a retry.
-            if first.code == "DERIVATION_INVALID":
+            # Derived proposals retain their diagnostic stage even when the whole answer needs a retry.  A miscopied
+            # reference is a refusal of the answer itself, so the fresh request names the field that held it.
+            if first.code == "DERIVATION_INVALID" and not miscopied.unresolved:
                 decode_stage = first.stage
             raise ContractError(first.code, first.field)
-        judge = getattr(model, "judge", None)
+        # One fresh answer may name what the claim is about; whatever it says then is judged as it stands.
+        if first_answer and (index := _refused_subject(value["claim_proposals"])) is not None:
+            raise ContractError("DERIVATION_INVALID", f"claim_proposals[{index}].subject")
+        judge = _judge_for(model, "judge", clock, started, request_end)
         if judge is not None:
-            judge = partial(call_model_before_deadline, judge, clock, started, request_end)
-        verdicts = prepare_publication(
+            _give_bare_values_to_their_author(value["claim_proposals"], roots)
+        batch_judge = _judge_for(model, "judge_support_batch", clock, started, request_end)
+        pub_value, resume_sources = _publication_value(
             storage,
             context,
             value,
+            item,
+            chunk,
+            judge,
+            roots=roots,
+            remaining_seconds=budget_left(started, clock, budget),
+        )
+        verdicts = prepare_publication(
+            storage,
+            context,
+            pub_value,
             roots,
             judge,
             remaining_seconds=budget_left(started, clock, budget),
             clock=clock,
+            batch_judge=batch_judge,
         )
     except (ContractError, ValueError, TypeError, json.JSONDecodeError) as exc:
         exc = _reconcile_publication_conflict(
@@ -1045,22 +1301,29 @@ def _process_ordinary(storage, clock, context, item, prepared, *, model, started
         pending_sources=pending_sources,
         chunk=chunk,
         rejected_items=tuple(rejected_items),
+        allowed_kinds=allowed_kinds,
     )
     try:
-        with using_support(verdicts):
+        resume_fps = resume_verdict_fingerprints(pub_value, resume_sources)
+        verdict_by_fp = {v.fingerprint: v for v in verdicts}
+        settled_resume = bool(resume_fps) and all(
+            (v := verdict_by_fp.get(fp)) is not None
+            and v.state
+            in {"supported", "unsupported", "uncertain", "unavailable_input_budget", "unavailable_capability"}
+            and (v.state != "supported" or is_nine_key_verdict(v))
+            for fp in resume_fps
+        )
+        with using_support(verdicts, judge_required=(judge is not None)):
             _publish_consolidation(
                 storage,
                 clock,
-                # A durable work item runs outside the originating host session.
-                # Use the session from its freshly read source, never from model
-                # output, so current_human can validate that session's actual
-                # latest evidence. Scope, project and the work/dependency fence
-                # remain unchanged; stale or unrelated human evidence still fails.
+                # Use the freshly read source's session so current_human checks that session's actual evidence.
                 replace(context, session_id=source.session_id, recent_messages=()),
                 value,
                 scope_id=item.scope_id,
                 remaining_seconds=budget_left(started, clock, budget),
                 work_fence=fence,
+                settled_resume=settled_resume,
             )
     except ContractError as exc:
         return _accept_refused(finish, exc)
@@ -1081,20 +1344,24 @@ class _PublicationTransaction:
         yield self.tx
 
 
-def _publish_consolidation(storage, clock, context, value, *, scope_id, remaining_seconds, work_fence):
+def _publication_value(storage, context, value, item, chunk, judge, *, roots, remaining_seconds):
+    """Resolve the exact resume proposals and full sources this publication pass will judge."""
+    if chunk is None:
+        return value, roots
+    if not chunk.final or judge is None:
+        return {**value, "resume_proposals": []}, ()
+    with storage.read(context, remaining_seconds=remaining_seconds) as tx:
+        full_source = tx.source(item.subject_ref, item.subject_revision)
+        if full_source is None:
+            raise ContractError("SOURCE_MISSING")
+        merged = preview_final_resumes(tx, item.work_id, value, chunk, full_source.event["content"])
+    return {**value, "resume_proposals": merged}, (full_source,)
+
+
+def _publish_consolidation(
+    storage, clock, context, value, *, scope_id, remaining_seconds, work_fence, settled_resume: bool = False
+):
     """Publish one ordinary batch, including its work outcome, in one write transaction."""
-    if work_fence.chunk is not None:
-        # Paged consolidation also applies earlier fragments; its cursor and
-        # fragment rejections are settled together by the existing page path.
-        return accept_consolidation(
-            storage,
-            clock,
-            context,
-            value,
-            scope_id=scope_id,
-            remaining_seconds=remaining_seconds,
-            work_fence=work_fence,
-        )
     with storage.write(context, remaining_seconds=remaining_seconds) as tx:
         accept = partial(
             accept_consolidation,
@@ -1106,7 +1373,8 @@ def _publish_consolidation(storage, clock, context, value, *, scope_id, remainin
         )
         conn = tx._check(write=True)
         kept, fence, receipt = _accept_valid_proposals(conn, accept, value, work_fence)
-        _require_published_proposal(conn, kept, fence, receipt)
+        if work_fence.chunk is None:
+            _require_published_proposal(conn, kept, fence, receipt, settled_resume=settled_resume)
         return receipt
 
 
@@ -1173,20 +1441,47 @@ def _probe_publication_items(conn, accept, value, fence):
     return kept, refused
 
 
-def _require_published_proposal(conn, value, fence, receipt):
+_SETTLED_RESUME_AUTHORITY_FIELDS = frozenset(
+    {"goal_authority", "resume_authority", "next_step_authority", "work_goal_unconfirmed"}
+)
+
+
+def _require_published_proposal(conn, value, fence, receipt, *, settled_resume: bool = False):
     """Retry a batch whose proposals were all refused during acceptance."""
     count = sum(len(value[field]) for field in _PROPOSAL_STAGES)
     if receipt.items or not count:
         return
     errors = conn.execute(
-        "SELECT error_code,error_field FROM work_error_details WHERE work_id=? AND lease_token=? "
+        "SELECT stage,error_code,error_field FROM work_error_details WHERE work_id=? AND lease_token=? "
         "AND stage IN ('claim','summary') ORDER BY detail_id",
         (fence.work_id, fence.lease_token),
     ).fetchall()
+    # Only a settled semantic or resume budget refusal stops here. A same-named
+    # error on any other stage or a genuine structural error must still reach
+    # the caller's retry.
+    settled_summary = (
+        {"resume_support_input_budget", *_SETTLED_RESUME_AUTHORITY_FIELDS}
+        if settled_resume
+        else {"resume_support_input_budget"}
+    )
+    unresolved = [
+        row
+        for row in errors
+        if not (
+            (
+                row[0] == "claim"
+                and row[1] == "DERIVATION_INVALID"
+                and row[2] in {"evidence_unsupported", "allowed_kinds", "support_input_budget"}
+            )
+            or (row[0] == "summary" and row[1] == "DERIVATION_INVALID" and row[2] in settled_summary)
+        )
+    ]
     # A proposal may be a duplicate and produce no mutation. Only refuse the
-    # whole result when every input item has a corresponding rejection.
-    if len(errors) >= count + len(fence.rejected_items):
-        raise ContractError(*errors[0])
+    # whole result when every input item has a corresponding rejection. A
+    # semantically unsupported item is already a settled rejection, not a
+    # malformed result that should be the whole batch's retry.
+    if len(errors) >= count + len(fence.rejected_items) and unresolved:
+        raise ContractError(unresolved[0][1], unresolved[0][2])
 
 
 def _reconcile_publication_conflict(storage, context, item, read, exc: Exception, *, left: float) -> Exception:
@@ -1256,4 +1551,8 @@ def build_consolidation_model(port) -> ConsolidationModel | None:
             messages = candidate_evaluation_messages(candidate, sources, validation_feedback=validation_feedback)
             return self._call(messages, remaining_seconds)
 
-    return Adapter()
+    class BatchAdapter(Adapter):
+        def judge_support_batch(self, messages, *, remaining_seconds=1.0):
+            return self._call(messages, remaining_seconds)
+
+    return BatchAdapter() if getattr(port, "supports_batch_judge", False) else Adapter()

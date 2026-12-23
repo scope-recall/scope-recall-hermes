@@ -36,7 +36,7 @@ from scope_recall.runtime.instance_config import RuntimeInstanceConfig
 from ..host_memory import read_host_instruction_entries
 from ..host_profiles import HOSTS, agent_run
 from ..runtime_wiring import strict_hook_budget, trusted_runtime_config
-from . import native_binding
+from . import native_binding, transcript
 from .boundary import (
     filter_capture_reply,
     without_lone_surrogates,
@@ -911,7 +911,7 @@ class CodexHookHandler:
         if event not in HOSTS[self.host].events:
             self.note("unsupported_event")
             return None
-        if agent_run(self.host, payload):
+        if agent_run(self.host, payload) or (self.call.local_record and transcript.agent_session(self.host, payload)):
             # A subagent's prompt is the agent that started it speaking, and its end is not the session's: like a
             # task notification, none of it is the person's. The host can send these hooks for the main session
             # only; this keeps a later version that sends them from storing a subagent under the person's session.

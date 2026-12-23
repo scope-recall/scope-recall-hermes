@@ -489,10 +489,43 @@ function renderReviews() {
   for (const item of reviewRows) {
     const row = node("article", undefined, $("review-items"));
     node("h3", t("review_" + item.source), row);
-    node("pre", typeof item.content === "string" ? item.content : JSON.stringify(item.content), row);
+    const content = typeof item.content === "string" ? item.content : JSON.stringify(item.content);
+    if (item.claim) {
+      const claim = item.claim;
+      const lines = [
+        t("reviewSubject") + ": " + (claim.subject ?? ""),
+        t("reviewPredicate") + ": " + (claim.predicate ?? ""),
+        t("reviewValue") + ": " + content,
+        t("kind") + ": " + t("claim_kind_" + claim.kind),
+      ];
+      if (claim.statement_kind && claim.statement_kind !== claim.kind) {
+        lines.push(t("reviewStatement") + ": " + t("statement_kind_" + claim.statement_kind));
+      }
+      if (Array.isArray(claim.conditions) && claim.conditions.length) {
+        lines.push(t("reviewConditions") + ": " + claim.conditions.join("\n"));
+      }
+      if (claim.valid_from) lines.push(t("reviewValidFrom") + ": " + claim.valid_from);
+      if (claim.valid_to) lines.push(t("reviewValidTo") + ": " + claim.valid_to);
+      node("pre", lines.join("\n"), row);
+    } else {
+      node("pre", content, row);
+    }
     node("h4", t("reviewEvidence"), row);
-    node("pre", JSON.stringify(item.evidence, null, 2), row);
-    node("span", t("reviewTime") + ": " + item.time, row);
+    const evidence = Array.isArray(item.evidence) ? item.evidence : [];
+    const quotes = item.claim
+      ? evidence
+        .map(span => span && span.quote)
+        .filter(quote => typeof quote === "string" && quote.trim())
+      : [];
+    if (quotes.length) {
+      for (const quote of quotes) node("pre", quote, row);
+      const details = node("details", undefined, row);
+      node("summary", t("reviewEvidenceDetails"), details);
+      node("pre", JSON.stringify(item.evidence, null, 2), details);
+    } else {
+      node("pre", JSON.stringify(item.evidence, null, 2), row);
+    }
+    node("p", t("reviewTime") + ": " + item.time, row);
     const chosen = [];
     for (const fragment of item.fragments || []) {
       const label = node("label", undefined, row);

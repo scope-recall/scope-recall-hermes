@@ -130,10 +130,12 @@ def _display_subject(value: Any) -> tuple[str, ...]:
     """Render internal verified principal references as natural-language speaker roles for rerankers."""
     rendered: list[str] = []
     for part in _text_parts(value):
-        if part.startswith("principal:human:"):
-            rendered.append("User")
-        elif part.startswith("principal:assistant:"):
-            rendered.append("Assistant")
+        if part.startswith("principal:"):
+            role = part.split(":", 2)[1] if part.count(":") >= 2 else ""
+            if role == "human" or role.endswith("-human"):
+                rendered.append("User")
+            elif role == "assistant" or role.endswith("-assistant"):
+                rendered.append("Assistant")
         elif not part.startswith("unresolved-source:"):
             rendered.append(part)
     return tuple(rendered)

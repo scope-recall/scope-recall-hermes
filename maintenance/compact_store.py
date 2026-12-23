@@ -112,7 +112,13 @@ def _exclusive_pager(source: Path, before: os.stat_result):
     # POSIX record locks belong to a process and must conflict with every
     # SQLite connection even when the command has been called in-process.
     argv = [sys.executable, "-IBS", str(SCRIPT_PATH), str(source), *map(str, file_revision(before))]
-    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as owner:
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as owner:
         if owner.stdout is None or owner.stdout.read(1) != b"1":
             raise BackupError("store is busy or the SQLite file could not be locked exclusively")
         yield owner

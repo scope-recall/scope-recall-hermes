@@ -608,6 +608,8 @@ class ResponsesRouteConfig:
 class _ConsolidationAdapter:
     """What both consolidation dialects share: the route, the ledger and the transport, and how a request is sent."""
 
+    supports_batch_judge = True
+
     def __init__(
         self,
         route: ConsolidationRouteConfig | ResponsesRouteConfig,

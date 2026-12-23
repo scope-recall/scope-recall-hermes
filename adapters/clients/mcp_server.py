@@ -36,6 +36,7 @@ from scope_recall.contracts import (
 from scope_recall.core import CoreConfig, MemoryCore
 from scope_recall.core.handoff import execute as execute_handoff
 from scope_recall.core.handoff import tool_schemas as handoff_schemas
+from scope_recall.core.native_review import review_claim_schema, submit_review_claim
 from scope_recall.core.read_views import DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_ITEMS
 from scope_recall.core.trace import TRACE_GUIDANCE, fence_trace_epoch
 
@@ -141,7 +142,11 @@ _TOOLS: tuple[tuple[str, str, ToolAnnotations], ...] = (
     ),
     (
         "propose_memory",
-        "Record an assistant-visible candidate without promoting it to authority. Protocol version 1.1.",
+        "Record an assistant-visible candidate without promoting it to authority. Protocol version 1.1. "
+        "Optional review_claim submits a claim for owner review instead of recording a candidate; it applies only "
+        "to the current user message, requires owner review enabled for the scope, and its content must be a "
+        "unique exact quote from that message that contains the complete value. It cannot be combined with "
+        "reason or evidence_refs and never publishes automatically.",
         ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False),
     ),
     (
@@ -811,6 +816,7 @@ class CodexMCPServer:
         evidence_refs: list[StrictStr] | None = None,
         reason: StrictStr | None = None,
         request_id: StrictStr | None = None,
+        review_claim: Annotated[dict[str, Any], Field(json_schema_extra=review_claim_schema())] | None = None,
     ) -> dict[str, Any]:
         body, call_id = self._request(
             protocol_version=protocol_version,
@@ -818,6 +824,7 @@ class CodexMCPServer:
             content=content,
             evidence_refs=evidence_refs,
             reason=reason,
+            review_claim=review_claim,
         )
         context = self._request_context(ctx, mutation=True, origin="assistant_visible")
         if not 1 <= len(body["content"]) <= MAX_CONTENT:
@@ -827,27 +834,37 @@ class CodexMCPServer:
             raise ContractError("INPUT_INVALID", "evidence_refs")
         if len(body.get("reason") or "") > 1024:
             raise ContractError("INPUT_INVALID", "reason")
+        if body.get("review_claim") is not None and (evidence_refs is not None or reason is not None):
+            raise ContractError("INPUT_INVALID", "review_claim")
         _config, live_audience = self._live_binding()
         if live_audience.capture_scope_id is None:
             raise ContractError("ACCESS_DENIED", "capture_scope")
         now = self.core.clock.utc_now()
-        event: SourceEvent = {
-            "protocol_version": PROTOCOL_VERSION,
-            "source_event_key": f"{self.host}-mcp:{self.session_id}:{call_id}",
-            "source_revision": 1,
-            "origin": "assistant_visible",
-            "role": "assistant",
-            "content": body["content"],
-            "occurred_at": now,
-            "recorded_at": now,
-            "time_precision": "instant",
-            "capture_state": "complete",
-            "evidence_refs": list(refs),
-        }
         human = self._request_context(ctx, mutation=True, origin="human_direct")
         with native_request_context(self, ctx, "propose_memory", body, human) as bound:
+            if body.get("review_claim") is not None:
+                result = submit_review_claim(
+                    self.core,
+                    bound,
+                    body["review_claim"],
+                    body["content"],
+                    scope_id=live_audience.capture_scope_id,
+                )
+                return self._reply(ctx, call_id, result)
             proof = bound.request_message
-            event["evidence_refs"] = list(dict.fromkeys([*refs, f"{proof.source_ref}@{proof.source_revision}"]))
+            event: SourceEvent = {
+                "protocol_version": PROTOCOL_VERSION,
+                "source_event_key": f"{self.host}-mcp:{self.session_id}:{call_id}",
+                "source_revision": 1,
+                "origin": "assistant_visible",
+                "role": "assistant",
+                "content": body["content"],
+                "occurred_at": now,
+                "recorded_at": now,
+                "time_precision": "instant",
+                "capture_state": "complete",
+                "evidence_refs": list(dict.fromkeys([*refs, f"{proof.source_ref}@{proof.source_revision}"])),
+            }
             context = replace(context, request_message=proof)
             receipt = self.core.record_event(
                 context, event, scope_id=live_audience.capture_scope_id, remaining_seconds=1.0

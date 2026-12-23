@@ -17,10 +17,32 @@ from .delete_storage import OBJECT_TABLES, canonical
 from .importance import set_importance
 from .management_query import MemoryFilter, browse, partition, session_refs, source_metadata, witnesses
 from .management_revision import correct, replay_revision, revision_request
+from .memory_instruction import (
+    latest_instruction_kinds,
+    normalize_instruction_kinds,
+    read_instruction_kinds,
+    write_instruction_kinds,
+)
 from .quarantine_management import preview_release, release_source, review_page
 from .restore import InstallationMaintenance, maintenance_context
 from .secret_patterns import contains_secret_like_text
 from .suppression import release
+
+_UNSET = object()
+
+
+def _instruction_record(scope_id, version, text, changed_at, changed_by, allowed_kinds):
+    """Serialize one instruction version; configured selection only keeps the new field."""
+    record: dict[str, object] = {
+        "scope_id": scope_id,
+        "version": version,
+        "text": text,
+        "changed_at": changed_at,
+        "changed_by": changed_by,
+    }
+    if allowed_kinds is not None:
+        record["allowed_kinds"] = list(allowed_kinds)
+    return record
 
 
 class MemoryManagement:
@@ -41,17 +63,28 @@ class MemoryManagement:
         if scope_id not in context.allowed_scope_ids:
             raise ContractError("ACCESS_DENIED", "scope_id")
         with self.core.storage.read(context) as tx:
-            return [
-                dict(row)
-                for row in tx._check().execute(
-                    "SELECT scope_id,version,text,changed_at,changed_by FROM scope_memory_instructions "
-                    "WHERE scope_id=? ORDER BY version DESC",
-                    (scope_id,),
+            conn = tx._check()
+            rows = conn.execute(
+                "SELECT scope_id,version,text,changed_at,changed_by FROM scope_memory_instructions "
+                "WHERE scope_id=? ORDER BY version DESC",
+                (scope_id,),
+            ).fetchall()
+            records = []
+            for row in rows:
+                kinds = read_instruction_kinds(conn, scope_id, row["version"])
+                records.append(
+                    _instruction_record(
+                        row["scope_id"], row["version"], row["text"], row["changed_at"], row["changed_by"], kinds
+                    )
                 )
-            ]
+            return records
 
-    def set_memory_instruction(self, scope_id, text):
-        """Append one owner instruction version; source and fact rows are unchanged."""
+    def set_memory_instruction(self, scope_id, text, allowed_kinds=_UNSET, *, clear_allowed_kinds=False):
+        """Append one owner instruction version; source and fact rows are unchanged.
+
+        Omitting the kind argument preserves this scope's explicit kinds; ``None``
+        (or ``clear_allowed_kinds``) clears them while keeping history intact.
+        """
         context = self._context()
         if scope_id not in context.allowed_scope_ids:
             raise ContractError("ACCESS_DENIED", "scope_id")
@@ -59,19 +92,34 @@ class MemoryManagement:
             raise ContractError("INPUT_INVALID", "instruction_max_2000_chars")
         if contains_secret_like_text(text):
             raise ContractError("SECRET_DETECTED", "memory_instruction")
+        if type(clear_allowed_kinds) is not bool:
+            raise ContractError("INPUT_INVALID", "clear_allowed_kinds")
+        if clear_allowed_kinds:
+            if allowed_kinds is not _UNSET and allowed_kinds is not None:
+                raise ContractError("INPUT_INVALID", "allowed_kinds")
+            allowed_kinds = None
+        selected = None if allowed_kinds is _UNSET else normalize_instruction_kinds(allowed_kinds)
         with self.core.storage.write(context, remaining_seconds=10) as tx:
             conn = tx._check()
             version = conn.execute(
                 "SELECT coalesce(max(version),0)+1 FROM scope_memory_instructions WHERE scope_id=?", (scope_id,)
             ).fetchone()[0]
+            if allowed_kinds is _UNSET:
+                selected = latest_instruction_kinds(tx, scope_id)
             changed_at = self.core.clock.utc_now()
             conn.execute(
                 "INSERT INTO scope_memory_instructions VALUES(?,?,?,?,?)",
                 (scope_id, version, text, changed_at, "local_user_management"),
             )
-            return dict(
-                scope_id=scope_id, version=version, text=text, changed_at=changed_at, changed_by="local_user_management"
+            write_instruction_kinds(
+                conn,
+                scope_id,
+                version,
+                selected,
+                now=changed_at,
+                memory_epoch=tx.memory_epoch(),
             )
+            return _instruction_record(scope_id, version, text, changed_at, "local_user_management", selected)
 
     def list(self, filters: MemoryFilter | None = None, *, limit=30, cursor=None):
         """Return one inventory page, with an opaque cursor for the next page."""

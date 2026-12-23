@@ -6,7 +6,6 @@
         "subject": "user",
         "predicate": "color",
         "value_text": "navy",
-        "conditions": [],
         "statement_kind": "assertion",
         "valid_from": "2026-09-06T12:00:00Z",
         "valid_to": null,
@@ -39,7 +38,10 @@
       "target_revision": null,
       "attribution": "author",
       "polarity": "affirmative",
-      "scope": "durable"
+      "scope": "durable",
+      "act": "preference",
+      "timing": "now",
+      "conditions": []
     }
   },
   {
@@ -49,7 +51,6 @@
         "subject": "user",
         "predicate": "color",
         "value_text": "orange",
-        "conditions": [],
         "statement_kind": "assertion",
         "valid_from": "2026-09-06T12:00:00Z",
         "valid_to": null,
@@ -82,7 +83,10 @@
       "target_revision": null,
       "attribution": "author",
       "polarity": "affirmative",
-      "scope": "durable"
+      "scope": "durable",
+      "act": "preference",
+      "timing": "now",
+      "conditions": []
     }
   },
   {
@@ -92,7 +96,6 @@
         "subject": "user",
         "predicate": "color",
         "value_text": "navy",
-        "conditions": [],
         "statement_kind": "assertion",
         "valid_from": "2026-09-06T12:00:00Z",
         "valid_to": null,
@@ -125,7 +128,10 @@
       "target_revision": null,
       "attribution": "author",
       "polarity": "affirmative",
-      "scope": "unasserted"
+      "scope": "unasserted",
+      "act": "unasserted",
+      "timing": "unknown",
+      "conditions": []
     }
   },
   {
@@ -135,7 +141,6 @@
         "subject": "user",
         "predicate": "color",
         "value_text": "navy",
-        "conditions": [],
         "statement_kind": "assertion",
         "valid_from": "2026-09-06T12:00:00Z",
         "valid_to": null,
@@ -192,7 +197,10 @@
       "target_revision": 1,
       "attribution": "author",
       "polarity": "affirmative",
-      "scope": "durable"
+      "scope": "durable",
+      "act": "preference",
+      "timing": "now",
+      "conditions": []
     }
   },
   {
@@ -202,7 +210,6 @@
         "subject": "user",
         "predicate": "color",
         "value_text": "orange",
-        "conditions": [],
         "statement_kind": "assertion",
         "valid_from": "2026-09-06T12:00:00Z",
         "valid_to": null,
@@ -259,7 +266,10 @@
       "target_revision": 1,
       "attribution": "author",
       "polarity": "affirmative",
-      "scope": "durable"
+      "scope": "durable",
+      "act": "preference",
+      "timing": "now",
+      "conditions": []
     }
   }
 ]

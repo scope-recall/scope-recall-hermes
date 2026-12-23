@@ -162,6 +162,7 @@ def _publish_token(path: Path, entropy: str | None) -> None:
                 ["icacls", str(pending), "/inheritance:r", "/grant:r", f"*{sid}:F", "*S-1-5-18:F"],
                 check=True,
                 capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         else:
             pending.chmod(0o600)

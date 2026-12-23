@@ -105,6 +105,11 @@ def choose_python(host: str, candidate: Path, *, explicit: bool) -> tuple[Path, 
 def install_package(command: list[str], python: Path) -> None:
     """Run only the approved venv package step, with bounded output and no credential-bearing error text."""
     if command:
-        result = subprocess.run(command, capture_output=True, timeout=300)
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         if result.returncode or probe_python_package(python).get("version") != __version__:
             raise InstallError("host venv package installation failed; preserve the environment and rerun setup")

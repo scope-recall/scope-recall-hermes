@@ -14,7 +14,7 @@ from scope_recall.runtime.model_budget import default_budget_policy
 # is returned in extraction and adoption descriptions, with no separate call.
 # Tokens count request message contents, using the runtime's token estimator.
 MEASURED_100 = {
-    "extraction": (113, 537312, 11642),
+    "extraction": (117, 494424, 12417),
     "entity_resolution": (16, 40303, 624),
     "embedding": (241, 72586, 0),
     "session_summary": (16, 42347, 1081),

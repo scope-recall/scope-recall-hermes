@@ -96,12 +96,30 @@ def _entry_arguments(command, action):
         command.add_argument("--actor", required=True)
 
 
+class _StoreOnce(argparse.Action):
+    """Keep one explicit option occurrence and reject a second one instead of overwriting it."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"{option_string} may be given only once")
+        setattr(namespace, self.dest, values)
+
+
 def _instruction_arguments(command, action):
     """Expose scope instruction fields only on management commands."""
     if action in {"instruction-get", "instruction-set"}:
         command.add_argument("--scope", required=True)
     if action == "instruction-set":
         command.add_argument("--text", required=True, help="instruction text, at most 2000 characters")
+        kinds = command.add_mutually_exclusive_group()
+        kinds.add_argument(
+            "--allowed-kinds",
+            action=_StoreOnce,
+            nargs="+",
+            metavar="KIND",
+            help="ordinary extraction kinds to allow for this scope",
+        )
+        kinds.add_argument("--clear-allowed-kinds", action="store_true", help="remove the kind restriction")
 
 
 def _health_arguments(command, action):
@@ -336,6 +354,14 @@ def _execute_instruction_or_health(api, args):
         return _execute_health(api, args)
     if args.action == "instruction-get":
         return {"instructions": api.memory_instructions(args.scope)}
+    clear = getattr(args, "clear_allowed_kinds", False)
+    if type(clear) is not bool:
+        raise ContractError("INPUT_INVALID", "clear_allowed_kinds")
+    if clear:
+        return api.set_memory_instruction(args.scope, args.text, clear_allowed_kinds=True)
+    enabled = getattr(args, "allowed_kinds", None)
+    if enabled is not None:
+        return api.set_memory_instruction(args.scope, args.text, allowed_kinds=enabled)
     return api.set_memory_instruction(args.scope, args.text)
 
 
