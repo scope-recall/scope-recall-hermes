@@ -1,6 +1,6 @@
 # Changelog
 
-## [4.3.0.dev0]
+## [4.3.0] - 2026-12-24
 
 Existing stores on schema `1138` require no migration.
 
