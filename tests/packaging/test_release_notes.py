@@ -100,3 +100,75 @@ def test_fenced_example_does_not_end_a_section_and_duplicate_sections_are_reject
     assert module.extract_version_section(changelog, "1.2.3") == body + "\n"
     with pytest.raises(ValueError):
         module.extract_version_section(changelog + "\n## [1.2.3]\nOther notes.", "1.2.3")
+
+
+def test_ci_workflow_fast_paths_release_stamps_and_docs_only(tmp_path):
+    """Verify ci.yml skips multi-OS test lanes only for pure version/manifest/docs PRs."""
+    import os
+    import re
+    import stat
+    import textwrap
+
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+    assert jobs["linux"]["needs"] == ["scope"]
+    assert "needs.scope.outputs.full_suite == 'true'" in jobs["linux"]["if"]
+    assert jobs["windows"]["needs"] == ["scope"]
+    assert "needs.scope.outputs.full_suite == 'true'" in jobs["windows"]["if"]
+    assert {"scope", "linux", "windows", "lint"}.issubset(set(jobs["ci-required"]["needs"]))
+    assert any("test_package_manifest.py" in s.get("run", "") for s in jobs["lint"]["steps"])
+
+    classify_run = next(s["run"] for s in jobs["scope"]["steps"] if s.get("id") == "classify")
+    match = re.search(r"python3 - <<'PY'\r?\n(.*?)\r?\nPY\s*$", classify_run, re.DOTALL)
+    assert match is not None
+    script_src = textwrap.dedent(match.group(1))
+
+    def classify(paths: list[str]) -> str:
+        repo = tmp_path / f"repo-{len(list(tmp_path.iterdir()))}"
+        repo.mkdir()
+        try:
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=repo, check=True)
+            (repo / "keep.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            if paths:
+                for rel in paths:
+                    target = repo / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("changed\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "head"], cwd=repo, check=True)
+            out = repo / "gh_out.txt"
+            env = {**os.environ, "EVENT_NAME": "pull_request", "BASE_SHA": base, "GITHUB_OUTPUT": str(out)}
+            subprocess.run([sys.executable, "-c", script_src], cwd=repo, env=env, check=True)
+            return out.read_text(encoding="utf-8").strip()
+        finally:
+            git_dir = repo / ".git"
+            if git_dir.exists():
+                for walk_root, _dirs, files in os.walk(git_dir):
+                    for name in files:
+                        os.chmod(Path(walk_root) / name, stat.S_IWRITE)
+
+    assert (
+        classify(
+            [
+                "_version.py",
+                "adapters/hermes/plugin.yaml",
+                "distribution/hermes/plugin.yaml",
+                "packaging/v11-module-allowlist.json",
+                "README.md",
+                "README.zh-CN.md",
+                "CHANGELOG.md",
+            ]
+        )
+        == "full_suite=false"
+    )
+    assert classify(["docs/manage.md"]) == "full_suite=false"
+    assert classify(["_version.py", "core/claims.py"]) == "full_suite=true"
+    assert classify([".github/workflows/ci.yml"]) == "full_suite=true"
+    assert classify([]) == "full_suite=true"

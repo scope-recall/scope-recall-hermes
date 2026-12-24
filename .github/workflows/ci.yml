@@ -32,11 +32,78 @@ env:
   PYTHONIOENCODING: "utf-8"
 
 jobs:
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full_suite: ${{ steps.classify.outputs.full_suite }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+
+          METADATA_ONLY_EXACT = {
+              "_version.py",
+              "adapters/hermes/plugin.yaml",
+              "distribution/hermes/plugin.yaml",
+              "packaging/v11-module-allowlist.json",
+              "CHANGELOG.md",
+              "README.md",
+              "README.zh-CN.md",
+              "CONTRIBUTING.md",
+              "SECURITY.md",
+              "LICENSE",
+          }
+
+          def is_metadata_or_docs_only(paths: list[str]) -> bool:
+              if not paths:
+                  return False
+              for raw in paths:
+                  p = raw.strip().replace("\\", "/")
+                  if p in METADATA_ONLY_EXACT:
+                      continue
+                  if p.startswith("docs/") and p.endswith(".md"):
+                      continue
+                  return False
+              return True
+
+          full_suite = True
+          if os.environ.get("EVENT_NAME") == "pull_request":
+              base = os.environ.get("BASE_SHA", "").strip()
+              if base:
+                  done = subprocess.run(
+                      ["git", "diff", "--name-only", f"{base}...HEAD"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if done.returncode == 0:
+                      changed = [ln for ln in done.stdout.splitlines() if ln.strip()]
+                      if is_metadata_or_docs_only(changed):
+                          full_suite = False
+
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a", encoding="utf-8") as fh:
+              fh.write(f"full_suite={'true' if full_suite else 'false'}\n")
+          print(f"full_suite={full_suite}")
+          PY
+
   # Consolidated Linux lanes cover both ends of the supported Python range
   # (3.11 runs all portable tiers including packaging and migration; 3.14 runs
   # the in-process tiers) without multiplying runner count per tier.
   linux:
     name: ubuntu-py${{ matrix.python }}
+    needs: [scope]
+    if: needs.scope.outputs.full_suite == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -77,6 +144,8 @@ jobs:
   # in two balanced runners.
   windows:
     name: windows-${{ matrix.lane }}
+    needs: [scope]
+    if: needs.scope.outputs.full_suite == 'true'
     runs-on: windows-latest
     timeout-minutes: 150
     strategy:
@@ -129,6 +198,8 @@ jobs:
         run: uv sync --locked --no-editable --extra lancedb --extra codex --extra dev --python 3.12
       - name: Check formatting, lint and types against the baseline
         run: uv run --no-sync python scripts/quality.py
+      - name: Verify package manifests, release notes, and wheel build metadata
+        run: uv run --no-sync pytest -q tests/packaging/test_package_manifest.py tests/packaging/test_release_notes.py tests/packaging/test_source_manifest.py
 
   # Optional single-runner macOS check: skipped on pull requests and default
   # manual dispatches so routine PRs never queue on scarce macOS runner pools.
@@ -191,6 +262,7 @@ jobs:
     if: ${{ !cancelled() }}
     permissions: {}
     needs:
+      - scope
       - linux
       - windows
       - lint
@@ -200,9 +272,15 @@ jobs:
     steps:
       - name: Require every CI dependency to succeed
         run: |
-          test "${{ needs.linux.result }}" = "success"
-          test "${{ needs.windows.result }}" = "success"
+          test "${{ needs.scope.result }}" = "success"
           test "${{ needs.lint.result }}" = "success"
+          if [ "${{ needs.scope.outputs.full_suite }}" = "true" ]; then
+            test "${{ needs.linux.result }}" = "success"
+            test "${{ needs.windows.result }}" = "success"
+          else
+            test "${{ needs.linux.result }}" = "skipped"
+            test "${{ needs.windows.result }}" = "skipped"
+          fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_macos }}" = "true" ]; then
             test "${{ needs.macos.result }}" = "success"
           else

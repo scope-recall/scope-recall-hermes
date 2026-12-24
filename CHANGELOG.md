@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.3.1.dev0]
+
+- **Release & documentation CI fast-path.** Pull requests that touch only release version stamps, changelog notes, or
+  markdown documentation now satisfy `ci-required` through `lint` plus manifest, release-notes, and wheel metadata
+  checks without repeating the multi-OS runtime test matrix.
+
 ## [4.3.0] - 2026-12-24
 
 Existing stores on schema `1138` require no migration.
