@@ -1,12 +1,24 @@
 name: CI
 
-# A change set runs this workflow once, on its pull request.  Main is
-# fast-forwarded to the tested head, so the release gate finds ci-required on
-# the commit it tags and a push to main does not repeat the suite.  A newer
-# push to the same pull request cancels the run it supersedes.
+# A change set runs this workflow once, on its pull request, using consolidated
+# Ubuntu (Python 3.11 and 3.14) and Windows (Python 3.12) lanes plus lint.
+# Main is fast-forwarded to the tested head, so the release gate finds
+# ci-required on the commit it tags and a push to main does not repeat the
+# suite.  A newer push to the same pull request cancels the run it supersedes.
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Run a single consolidated macOS check job"
+        required: false
+        default: false
+        type: boolean
+      include_windows_integration:
+        description: "Run the Windows integration baseline"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -20,54 +32,21 @@ env:
   PYTHONIOENCODING: "utf-8"
 
 jobs:
-  test:
-    name: ${{ matrix.os }}-${{ matrix.tier }}
-    runs-on: ${{ matrix.os }}
+  # Consolidated Linux lanes cover both ends of the supported Python range
+  # (3.11 runs all portable tiers including packaging and migration; 3.14 runs
+  # the in-process tiers) without multiplying runner count per tier.
+  linux:
+    name: ubuntu-py${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        # Each layer runs its own tier: integration selects a shared
-        # baseline and does not replace the layer-specific test sets.
-        tier: [unit, contract, storage, capture, claims, deletion, episodes, retrieval, packaging, migration]
-        # Host and native process checks run on Windows. Host includes
-        # Task Scheduler paths; native requires LanceDB. Linux and macOS
-        # coverage for these process tiers needs its own validation.
         include:
-          - os: windows-latest
-            tier: host
-          - os: windows-latest
-            tier: native
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: "3.12"
-          cache: pip
-      - name: Install test dependencies
-        env:
-          PIP_CONSTRAINT: constraints/release.txt
-        run: python -m pip install ".[lancedb,codex,dev]" uv
-      - name: Record SQLite capabilities
-        # This records the standard-library build the tier actually uses.
-        # A missing extension capability is data, not a probe-job failure.
-        run: python tests/public_bench/probe_sqlite.py
-      - name: Run tier (no implicit retries)
-        run: python scripts/check.py --tier ${{ matrix.tier }} --task P17
-
-  # The in-process tiers cover both ends of the supported Python range on
-  # each platform to catch parser and standard-library differences. The
-  # process tiers use the shared interpreter configured above.
-  test-python-range:
-    name: ${{ matrix.os }}-py${{ matrix.python }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.11", "3.14"]
+          - python: "3.11"
+            tiers: "unit contract storage capture claims deletion episodes retrieval packaging migration"
+          - python: "3.14"
+            tiers: "unit contract storage capture claims deletion episodes retrieval"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -81,12 +60,52 @@ jobs:
           PIP_CONSTRAINT: constraints/release.txt
         run: python -m pip install ".[lancedb,codex,dev]" uv
       - name: Record SQLite capabilities
+        # This records the standard-library build the lane actually uses.
+        # A missing extension capability is data, not a probe-job failure.
         run: python tests/public_bench/probe_sqlite.py
-      - name: Run the in-process tiers (no implicit retries)
+      - name: Run tiers (no implicit retries)
         shell: bash
         run: |
           failed=""
-          for tier in unit contract storage capture claims deletion episodes retrieval; do
+          for tier in ${{ matrix.tiers }}; do
+            python scripts/check.py --tier "${tier}" --task P17 || failed="${failed} ${tier}"
+          done
+          test -z "${failed}" || { echo "failed tiers:${failed}"; exit 1; }
+
+  # Consolidated Windows Python 3.12 lanes cover every portable tier plus the
+  # Windows-specific host (Task Scheduler) and native (LanceDB) process suites
+  # in two balanced runners.
+  windows:
+    name: windows-${{ matrix.lane }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: contract
+            tiers: "unit storage capture claims deletion episodes contract"
+          - lane: system
+            tiers: "retrieval packaging migration host native"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install test dependencies
+        env:
+          PIP_CONSTRAINT: constraints/release.txt
+        run: python -m pip install ".[lancedb,codex,dev]" uv
+      - name: Record SQLite capabilities
+        run: python tests/public_bench/probe_sqlite.py
+      - name: Run tiers (no implicit retries)
+        shell: bash
+        run: |
+          failed=""
+          for tier in ${{ matrix.tiers }}; do
             python scripts/check.py --tier "${tier}" --task P17 || failed="${failed} ${tier}"
           done
           test -z "${failed}" || { echo "failed tiers:${failed}"; exit 1; }
@@ -111,14 +130,44 @@ jobs:
       - name: Check formatting, lint and types against the baseline
         run: uv run --no-sync python scripts/quality.py
 
+  # Optional single-runner macOS check: skipped on pull requests and default
+  # manual dispatches so routine PRs never queue on scarce macOS runner pools.
+  macos:
+    name: macos-consolidated
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos == true
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install test dependencies
+        env:
+          PIP_CONSTRAINT: constraints/release.txt
+        run: python -m pip install ".[lancedb,codex,dev]" uv
+      - name: Record SQLite capabilities
+        run: python tests/public_bench/probe_sqlite.py
+      - name: Run portable tiers (no implicit retries)
+        shell: bash
+        run: |
+          failed=""
+          for tier in unit contract storage capture claims deletion episodes retrieval packaging migration; do
+            python scripts/check.py --tier "${tier}" --task P17 || failed="${failed} ${tier}"
+          done
+          test -z "${failed}" || { echo "failed tiers:${failed}"; exit 1; }
+
   # The integration baseline takes 35 to 45 minutes on a Windows runner, so it
   # runs where the change is made, before the pull request opens
-  # (CONTRIBUTING.md), and here only when the workflow is dispatched by hand.
-  # Host and native run on every pull request in the matrix above.
+  # (CONTRIBUTING.md), and here only when explicitly opted into by hand.
   windows-integration:
     name: windows-integration
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.include_windows_integration == true
     runs-on: windows-latest
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -142,15 +191,25 @@ jobs:
     if: ${{ !cancelled() }}
     permissions: {}
     needs:
-      - test
-      - test-python-range
+      - linux
+      - windows
       - lint
+      - macos
       - windows-integration
     runs-on: ubuntu-latest
     steps:
       - name: Require every CI dependency to succeed
         run: |
-          test "${{ needs.test.result }}" = "success"
-          test "${{ needs.test-python-range.result }}" = "success"
+          test "${{ needs.linux.result }}" = "success"
+          test "${{ needs.windows.result }}" = "success"
           test "${{ needs.lint.result }}" = "success"
-          test "${{ needs.windows-integration.result }}" = "${{ github.event_name == 'workflow_dispatch' && 'success' || 'skipped' }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_macos }}" = "true" ]; then
+            test "${{ needs.macos.result }}" = "success"
+          else
+            test "${{ needs.macos.result }}" = "skipped"
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_windows_integration }}" = "true" ]; then
+            test "${{ needs.windows-integration.result }}" = "success"
+          else
+            test "${{ needs.windows-integration.result }}" = "skipped"
+          fi

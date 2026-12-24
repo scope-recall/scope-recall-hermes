@@ -148,10 +148,9 @@ the recorded fixture and update its filename references when recording another
 release. Run `tests/unit/test_hermes_surface.py`. `scan` creates an inventory
 without transferring dispositions.
 
-The catalog-install workflow includes both sections in the job summary. Weekly
-and manual runs fail only for action-required changes or input errors. Pull
-requests report both levels without failing for differences; input errors still
-fail.
+The catalog-install workflow includes both sections in the job summary. Manual
+runs fail only for action-required changes or input errors. Pull requests report
+both levels without failing for differences; input errors still fail.
 
 ## The recall benchmark
 

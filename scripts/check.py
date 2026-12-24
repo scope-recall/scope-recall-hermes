@@ -67,6 +67,10 @@ HEAVY_FILE_SECONDS = {
     # A hundred complete worker turns include adoption probes and metered local model substitutes.
     "tests/contract/test_setup_workload.py": 600,
     "tests/contract/test_memory_export.py": 300,
+    # These contract suites build full SQLite stores across ~240 semantic-governance and adversarial cases
+    # (~70 s combined on a local SSD), which pushes slow GitHub Windows runners past the per-file budget.
+    "tests/contract/test_support_statement_scope.py": 450,
+    "tests/contract/test_adversarial_generalization.py": 300,
     "tests/host/codex/test_shared_client.py": 300,
     "tests/host/codex/test_dsh_remote.py": 300,
     # Nearly every case builds, upgrades and reopens a store written by an earlier release.  The migration tier

@@ -197,13 +197,16 @@ def test_initialize_attach_and_configure_remote_entry(tmp_path, host):
 
 
 def test_real_hermes_remote_exercise_uses_existing_job_and_loopback():
-    """The real-host exercise is part of both catalog jobs and its source parses on the supported Python."""
+    """The real-host exercise runs in the catalog job and its source parses on the supported Python."""
     script = ROOT / ".github/scripts/hermes_remote_install.py"
     source = script.read_text(encoding="utf-8-sig")
     ast.parse(source, filename=str(script), feature_version=(3, 11))
-    workflow = yaml.safe_load((ROOT / ".github/workflows/hermes-catalog-install.yml").read_text(encoding="utf-8"))
+    workflow_text = (ROOT / ".github/workflows/hermes-catalog-install.yml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load(workflow_text)
+    raw_on = yaml.load(workflow_text, Loader=yaml.BaseLoader)["on"]
     job = workflow["jobs"]["install"]
-    assert job["strategy"]["matrix"]["os"] == ["ubuntu-latest", "macos-latest"]
+    assert job["strategy"]["matrix"]["os"] == ["ubuntu-latest"]
+    assert "schedule" not in raw_on
     assert any(step.get("run") == "python .github/scripts/hermes_remote_install.py" for step in job["steps"])
     assert "loopback_chat_model.py" in source
     assert '"--listen",\n            "127.0.0.1"' in source or '"--listen", "127.0.0.1"' in source

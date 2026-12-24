@@ -1,6 +1,6 @@
 name: Hermes catalog install
 
-# A fresh Hermes on Linux and macOS installs Scope Recall the way the plugin catalog does, runs setup, and is checked
+# A fresh Hermes on Linux installs Scope Recall the way the plugin catalog does, runs setup, and is checked
 # for recall in a new session and a correction against a loopback model. A second profile then uses the same store
 # as a remote entry through the public remote commands, checked for recall both ways and replay after an outage.
 # Runs when the Hermes install path or the remote entry path changes, and on demand.
@@ -33,8 +33,6 @@ on:
       - ".github/scripts/loopback_chat_model.py"
       - "scripts/hermes_surface.py"
       - "fixtures/hermes/**"
-  schedule:
-    - cron: "23 8 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -48,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6

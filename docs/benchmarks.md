@@ -282,9 +282,10 @@ The test command is `python -X utf8 scripts/check.py --tier <name>`:
 `release` selects unit, contract, native, host, migration and packaging.
 A complete T0–T3 run also executes storage, capture, claims, deletion, episodes,
 retrieval and integration; `release` alone does not replace those selections.
-Pull-request CI runs the main tiers on Ubuntu, Windows and macOS, and host and native on Windows. The
-integration tier runs locally before a pull request opens, and in CI only when the workflow is dispatched by
-hand. The CI jobs record their actual Python SQLite version and extension-loading capability.
+Pull-request CI runs the main tiers in consolidated Ubuntu (Python 3.11 and 3.14) and Windows (Python 3.12)
+jobs, plus host and native on Windows. The Windows integration tier and consolidated macOS check run locally or
+when the workflow is dispatched by hand with their opt-in inputs. The CI jobs record their actual Python SQLite
+version and extension-loading capability.
 Windows measurements do not establish Linux or macOS behavior; run the same
 commands and frozen workload on those machines separately.
 
