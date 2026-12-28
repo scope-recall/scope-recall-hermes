@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -371,22 +372,31 @@ def _person_words(entry: transcript.Said | None, host: str = "claude-code") -> t
     return replace(entry, text=text) if text.strip() else None
 
 
-def _codex_named_lines(record, lines):
-    """Join the existing prompt key only to the turn's first actual native user id."""
-    if record is None:
-        return lines
-    try:
-        if record.stat().st_size > transcript.READ_BYTES:
-            raise ValueError("record exceeds native binding allowance")
-        parsed_rows = []
-        for raw_line in record.read_text(encoding="utf-8-sig").splitlines():
-            if not raw_line.strip():
+def _iter_codex_user_rows(record: Path) -> Iterator[dict[str, Any]]:
+    """Stream bounded rollout JSONL rows that can carry a Codex turn opener."""
+    with record.open("rb") as handle:
+        while True:
+            line, _consumed, complete = transcript._read_bounded_line(handle)
+            if not complete:
+                break
+            if line is None:
+                continue
+            if b"\\u" not in line and (b'"response_item"' not in line or b'"user"' not in line):
                 continue
             try:
-                parsed_rows.append(json.loads(raw_line))
-            except ValueError:
+                row = json.loads(line.lstrip(b"\xef\xbb\xbf"))
+            except (ValueError, RecursionError):
                 continue
-        openers = transcript.codex_openers(parsed_rows)
+            if isinstance(row, dict):
+                yield row
+
+
+def _codex_named_lines(record, lines):
+    """Join the existing prompt key only to the turn's first actual native user id."""
+    if record is None or not any(entry is not None and entry.native_occurrence for _end, entry in lines):
+        return lines
+    try:
+        openers = transcript.codex_openers(_iter_codex_user_rows(record), require_mcp_attribution=False)
     except (OSError, ValueError, TypeError):
         return [(end, replace(entry, native_occurrence=False) if entry is not None else None) for end, entry in lines]
     return [

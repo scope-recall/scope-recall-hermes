@@ -233,7 +233,7 @@ def codex_said(row: object) -> Said | None:
     entry = payload.get("id") or row.get("id")
     if type(entry) is not str or not entry.strip() or len(entry) > 100:
         entry = "rollout:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
-    native = codex_user_occurrence(row) if role == "user" else None
+    native = codex_user_occurrence(row, require_mcp_attribution=False) if role == "user" else None
     return (
         Said(entry, role, text, stamp, native_occurrence=True)
         if native is not None
@@ -241,7 +241,15 @@ def codex_said(row: object) -> Said | None:
     )
 
 
-def codex_user_occurrence(row) -> tuple[str, str, str, int, int, str] | None:
+def _valid_codex_mcp_attribution(meta: dict[str, object], *, required: bool) -> bool:
+    """Require ``{"status": "none"}`` for binding, while replay also accepts an absent attribution key."""
+    value = meta.get("mcp_attribution")
+    if required:
+        return value == {"status": "none"}
+    return "mcp_attribution" not in meta or value == {"status": "none"}
+
+
+def codex_user_occurrence(row, *, require_mcp_attribution: bool = True) -> tuple[str, str, str, int, int, str] | None:
     """Read the supported retained user record strictly; unknown provenance grants nothing.
 
     The wire message id and retained revision identify an occurrence even when
@@ -286,7 +294,7 @@ def codex_user_occurrence(row) -> tuple[str, str, str, int, int, str] | None:
         or not isinstance(provenance, list)
         or len(provenance) != len(blocks)
         or any(not isinstance(item, dict) or item.get("provenance") != {"type": "user"} for item in provenance)
-        or meta.get("mcp_attribution") != {"status": "none"}
+        or not _valid_codex_mcp_attribution(meta, required=require_mcp_attribution)
         or any(
             not isinstance(block, dict) or block.get("type") != "input_text" or type(block.get("text")) is not str
             for block in blocks
@@ -299,7 +307,7 @@ def codex_user_occurrence(row) -> tuple[str, str, str, int, int, str] | None:
     return cast(str, message), cast(str, revision), cast(str, turn), sequence, order, text
 
 
-def codex_openers(rows):
+def codex_openers(rows, *, require_mcp_attribution: bool = True):
     """Map each turn's first native user boundary to its wire message id.
 
     Input order is not assumed to restart at zero. An incomplete first user
@@ -322,7 +330,7 @@ def codex_openers(rows):
             continue
         if _is_codex_harness_envelope(payload):
             continue
-        occurrence = codex_user_occurrence(row)
+        occurrence = codex_user_occurrence(row, require_mcp_attribution=require_mcp_attribution)
         if occurrence is None and not _has_codex_user_provenance(payload):
             blocks = payload.get("content")
             if isinstance(blocks, list):
