@@ -510,3 +510,14 @@ def test_codex_review_claim_refusals_leave_no_pending_review_or_source(native_co
     assert _review_counts(w) == before
     assert owner.reviews(source="fact")["items"] == pending
     assert pending == []
+
+
+def test_codex_missing_mcp_attribution_still_refuses_mutation_binding(native_codex):
+    """Relaxing replay identity never relaxes strict native_binding mutation authorization."""
+    w = native_codex
+    w.prepare()
+    w.rows[1]["metadata"].pop("mcp_attribution")
+    w.write()
+    with pytest.raises(ContractError):
+        w.call("revise", w.body)
+    assert w.core.current_claim(w.context, w.claim.ref).revision == 1

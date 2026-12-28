@@ -791,3 +791,295 @@ def test_explicit_replay_continues_after_a_bounded_capture_page(store, tmp_path,
     assert len(calls) > 1
     with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
         assert db.execute("SELECT count(*) FROM source_events WHERE entry_id='claude-code'").fetchone()[0] == 4
+
+
+def _codex_retained_user_row(
+    text: str,
+    turn: str,
+    *,
+    message: str = "TEST-msg-1",
+    sequence: int = 1,
+    order: int = 0,
+    include_mcp_attribution: bool = True,
+    mcp_attribution: object = None,
+    complete: bool = True,
+) -> dict[str, object]:
+    meta: dict[str, object] = {
+        "history_sequence": sequence,
+        "sampled_through_sequence": 0,
+        "retained_source": {
+            "id": {"message_id": message, "turn_id": turn, "role": "user"},
+            "revision": "TEST-rev-" + message,
+            "complete": complete,
+        },
+        "client_authored": False,
+        "user_input_order": order,
+    }
+    if include_mcp_attribution:
+        meta["mcp_attribution"] = {"status": "none"} if mcp_attribution is None else mcp_attribution
+    return {
+        "timestamp": NOW,
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "id": message,
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": turn,
+                "content_item_kinds": ["user.text"],
+                "content_item_metadata": [{"provenance": {"type": "user"}}],
+            },
+        },
+        "metadata": meta,
+    }
+
+
+def _write_codex_padding(handle, *, count: int = 257, chunk_bytes: int = 64 * 1024) -> None:
+    pad = json.dumps({"timestamp": NOW, "type": "event_msg", "payload": {"pad": "x" * chunk_bytes}}) + "\n"
+    for _ in range(count):
+        handle.write(pad)
+
+
+@pytest.mark.parametrize("kind", ["full", "missing", "large"])
+@pytest.mark.parametrize("first", ["hook", "replay"])
+def test_codex_hook_and_replay_idempotent_across_attribution_and_size(store, tmp_path, kind, first):
+    """Codex hook and replay share one source event key without mcp_attribution and past READ_BYTES."""
+    root, _homes, _client, scope = store
+    home = tmp_path / f"TEST-codex-{kind}-{first}"
+    attach_shared_record(
+        root,
+        client_entry_record(
+            host="codex",
+            home=home,
+            entry_id="ledger-client",
+            display_name="Codex idempotence",
+            attached_at=NOW,
+            allowed_scope_ids=[scope],
+            writable_scope_ids=[scope],
+            capture_scope_id=scope,
+        ),
+        now=NOW,
+    )
+    session = f"TEST-codex-session-{kind}-{first}"
+    turn = f"TEST-codex-turn-{kind}-{first}"
+    prompt = f"TEST codex idempotent {kind} {first}"
+    record = home / "sessions/2026/10/01" / f"rollout-TEST-{session}.jsonl"
+    record.parent.mkdir(parents=True)
+    with record.open("w", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps({"type": "session_meta", "payload": {"id": session, "cwd": str(tmp_path)}, "timestamp": NOW})
+            + "\n"
+        )
+        if kind == "large":
+            _write_codex_padding(handle)
+        handle.write(
+            json.dumps(
+                _codex_retained_user_row(
+                    prompt,
+                    turn,
+                    message="TEST-msg-open",
+                    include_mcp_attribution=(kind != "missing"),
+                )
+            )
+            + "\n"
+        )
+    config = load_shared_client(home, "codex")
+
+    def run_hook() -> None:
+        with closing(CodexHookHandler(config)) as hook:
+            hook.handle_payload(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": session,
+                    "turn_id": turn,
+                    "cwd": str(tmp_path),
+                    "prompt": prompt,
+                }
+            )
+
+    def run_replay() -> None:
+        for _ in range(4):
+            reconcile_store(config.to_binding(), seconds=10)
+
+    if first == "hook":
+        run_hook()
+        run_replay()
+    else:
+        run_replay()
+        run_hook()
+
+    assert _sources(root) == [("user", prompt)]
+
+
+def test_codex_large_rollout_keeps_identical_steer_distinct_from_opener(store, tmp_path):
+    """Past READ_BYTES, a page-2 steer with identical text stays distinct and never steals the opener key."""
+    root, _homes, _client, scope = store
+    home = tmp_path / "TEST-codex-steer-large"
+    attach_shared_record(
+        root,
+        client_entry_record(
+            host="codex",
+            home=home,
+            entry_id="ledger-client",
+            display_name="Codex large steer",
+            attached_at=NOW,
+            allowed_scope_ids=[scope],
+            writable_scope_ids=[scope],
+            capture_scope_id=scope,
+        ),
+        now=NOW,
+    )
+    session = "TEST-codex-large-steer"
+    turn = "TEST-codex-turn-steer"
+    prompt = "TEST repeated user prompt"
+    record = home / "sessions/2026/10/01" / f"rollout-TEST-{session}.jsonl"
+    record.parent.mkdir(parents=True)
+    with record.open("w", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps({"type": "session_meta", "payload": {"id": session, "cwd": str(tmp_path)}, "timestamp": NOW})
+            + "\n"
+        )
+        handle.write(
+            json.dumps(
+                _codex_retained_user_row(
+                    prompt, turn, message="TEST-open", sequence=1, order=7, include_mcp_attribution=False
+                )
+            )
+            + "\n"
+        )
+        _write_codex_padding(handle)
+        handle.write(
+            json.dumps(
+                _codex_retained_user_row(
+                    prompt, turn, message="TEST-steer", sequence=2, order=8, include_mcp_attribution=False
+                )
+            )
+            + "\n"
+        )
+    config = load_shared_client(home, "codex")
+    with closing(CodexHookHandler(config)) as hook:
+        hook.handle_payload(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": session,
+                "turn_id": turn,
+                "cwd": str(tmp_path),
+                "prompt": prompt,
+            }
+        )
+    for _ in range(4):
+        reconcile_store(config.to_binding(), seconds=10)
+
+    assert _sources(root) == [("user", prompt), ("user", prompt)]
+    with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
+        keys = [
+            row[0]
+            for row in db.execute(
+                "SELECT source_event_key FROM source_events WHERE entry_id='ledger-client' ORDER BY rowid"
+            )
+        ]
+    assert len(set(keys)) == 2
+
+
+def test_codex_large_rollout_incomplete_opener_blocks_steer_from_taking_prompt_id(store, tmp_path):
+    """An incomplete page-1 opener still prevents a page-2 steer from claiming the turn prompt key."""
+    from scope_recall.adapters.clients.boundary import host_source_key
+
+    root, _homes, _client, scope = store
+    home = tmp_path / "TEST-codex-incomplete-large"
+    attach_shared_record(
+        root,
+        client_entry_record(
+            host="codex",
+            home=home,
+            entry_id="ledger-client",
+            display_name="Codex large incomplete opener",
+            attached_at=NOW,
+            allowed_scope_ids=[scope],
+            writable_scope_ids=[scope],
+            capture_scope_id=scope,
+        ),
+        now=NOW,
+    )
+    session = "TEST-codex-large-incomplete"
+    turn = "TEST-codex-turn-incomplete"
+    record = home / "sessions/2026/10/01" / f"rollout-TEST-{session}.jsonl"
+    record.parent.mkdir(parents=True)
+    with record.open("w", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps({"type": "session_meta", "payload": {"id": session, "cwd": str(tmp_path)}, "timestamp": NOW})
+            + "\n"
+        )
+        handle.write(
+            json.dumps(
+                _codex_retained_user_row(
+                    "TEST incomplete opener",
+                    turn,
+                    message="TEST-open-incomplete",
+                    sequence=1,
+                    order=0,
+                    include_mcp_attribution=False,
+                    complete=False,
+                )
+            )
+            + "\n"
+        )
+        _write_codex_padding(handle)
+        handle.write(
+            json.dumps(
+                _codex_retained_user_row(
+                    "TEST later steer",
+                    turn,
+                    message="TEST-steer-valid",
+                    sequence=2,
+                    order=1,
+                    include_mcp_attribution=False,
+                )
+            )
+            + "\n"
+        )
+    config = load_shared_client(home, "codex")
+    for _ in range(4):
+        reconcile_store(config.to_binding(), seconds=10)
+
+    expected_steer_key = host_source_key(
+        host="codex",
+        installation_id=config.installation_id,
+        session_id=session,
+        event_kind="record",
+        event_id="TEST-steer-valid",
+    )
+    expected_turn_key = host_source_key(
+        host="codex",
+        installation_id=config.installation_id,
+        session_id=session,
+        event_kind="user",
+        event_id=turn,
+    )
+    with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
+        keys = [
+            row[0]
+            for row in db.execute(
+                "SELECT source_event_key FROM source_events WHERE entry_id='ledger-client' ORDER BY rowid"
+            )
+        ]
+    assert expected_steer_key in keys
+    assert expected_turn_key not in keys
+
+
+def test_codex_said_still_rejects_non_none_mcp_attribution():
+    """Explicit non-none mcp_attribution is never promoted to a native user occurrence."""
+    from scope_recall.adapters.clients.transcript import codex_openers, codex_said
+
+    attributed = _codex_retained_user_row(
+        "TEST attributed prompt",
+        "TEST-turn-attr",
+        message="TEST-msg-attr",
+        include_mcp_attribution=True,
+        mcp_attribution={"status": "attributed"},
+    )
+    parsed = codex_said(attributed)
+    assert parsed is not None
+    assert parsed.native_occurrence is False
+    assert codex_openers([attributed], require_mcp_attribution=False) == {}
