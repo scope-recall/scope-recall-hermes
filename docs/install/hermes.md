@@ -54,7 +54,11 @@ catalog-installed plugin directory under Hermes's control. Unsupported YAML layo
 2. Run `scope-recall setup --host hermes`, review its plan and confirm.
 3. Start a new host session and complete any approval shown by the host.
 
-Discovery uses `HERMES_HOME`, otherwise `~/.hermes`. A host-local venv is preferred; setup shows the exact interpreter
+Discovery honors `HERMES_HOME` first. On Windows it otherwise uses `%LOCALAPPDATA%\hermes`
+(defaulting to `~/AppData/Local/hermes`) with any `HERMES_DATA_DIR_SUFFIX` appended.
+An existing `~/.hermes` is used if the Windows directory is absent and no suffix is set.
+On other platforms the default is `~/.hermes`. If both directories exist, set `HERMES_HOME` explicitly
+to select the older one. A host-local venv is preferred; setup shows the exact interpreter
 and whether it fell back to its own Python. Use `--home` or `--python` only to override that choice.
 
 Setup selects memory.provider: scope-recall in config.yaml and installs the provider and memory skill.

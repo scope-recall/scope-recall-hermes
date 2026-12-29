@@ -46,6 +46,7 @@ from .install_common import (
     reject_symlink_chain,
     validate_identifier,
 )
+from .setup_discovery import native_hermes_home
 
 # Hermes 0.21+ ``_memory_provider_init_kwargs`` hardcodes agent_workspace="hermes".
 # The public installer must bind that exact host value; identifiers are not aliased.
@@ -97,12 +98,7 @@ def registration(instance: Path, python_executable: Path | None) -> str:
 def profile_identity(home: Path) -> str:
     """Infer the host's profile name from its native or custom root without importing Hermes."""
     resolved = home.resolve()
-    suffix = os.environ.get("HERMES_DATA_DIR_SUFFIX", "")
-    native = (
-        Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / ("hermes" + suffix)
-        if sys.platform == "win32"
-        else Path.home() / (".hermes" + suffix)
-    ).resolve()
+    native = native_hermes_home(os.environ, Path.home(), platform=sys.platform).resolve()
     if resolved.is_relative_to(native):
         root = native
     else:

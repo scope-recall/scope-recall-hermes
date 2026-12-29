@@ -2,6 +2,10 @@
 
 ## [4.3.1.dev0]
 
+- **Windows Hermes discovery.** Setup now finds Hermes under local application data and honors
+  `HERMES_DATA_DIR_SUFFIX`. An explicit `HERMES_HOME` still wins. Existing `~/.hermes` installations
+  remain discoverable when there is no native directory or suffix.
+
 - **Release & documentation CI fast-path.** Pull requests that touch only release version stamps, changelog notes, or
   markdown documentation now satisfy `ci-required` through `lint` plus manifest, release-notes, and wheel metadata
   checks without repeating the multi-OS runtime test matrix.

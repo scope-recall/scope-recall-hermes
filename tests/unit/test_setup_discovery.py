@@ -107,3 +107,44 @@ def test_host_registry_matches_protocol_and_setup_choices():
     assert host_registry.HOSTS["antigravity"].integration == "hook"
     assert host_registry.HOSTS["minimax-code"].integration == "hook"
     assert "cherry-studio" not in host_registry.REMOTE_HOSTS
+
+
+def test_windows_discovers_hermes_in_local_appdata(tmp_path):
+    from scope_recall.maintenance.setup_discovery import host_locations
+
+    user = tmp_path / "user"
+    native = user / "AppData" / "Local" / "hermes"
+    native.mkdir(parents=True)
+    env = {"USERPROFILE": str(user)}
+    assert host_locations(env, platform="win32")["hermes"] == native
+    assert host_locations(env, platform="linux")["hermes"] == user / ".hermes"
+    (user / ".hermes").mkdir()
+    assert host_locations(env, platform="win32")["hermes"] == native
+    relocated = tmp_path / "redirected"
+    env.update(LOCALAPPDATA=str(relocated), HERMES_DATA_DIR_SUFFIX="-work")
+    expected = relocated / "hermes-work"
+    expected.mkdir(parents=True)
+    assert host_locations(env, platform="win32")["hermes"] == expected
+    env["HERMES_HOME"] = str(user / "custom")
+    assert host_locations(env, platform="win32")["hermes"] == user / "custom"
+
+
+def test_windows_keeps_existing_legacy_hermes_home(tmp_path):
+    from scope_recall.maintenance.setup_discovery import host_locations
+
+    legacy = tmp_path / ".hermes"
+    legacy.mkdir()
+    env = {"USERPROFILE": str(tmp_path), "LOCALAPPDATA": str(tmp_path / "apps")}
+    assert host_locations(env, platform="win32")["hermes"] == legacy
+
+
+def test_windows_does_not_redirect_a_separate_hermes_install_to_legacy(tmp_path):
+    import pytest
+    from scope_recall.maintenance.setup_discovery import host_locations
+
+    (tmp_path / ".hermes").mkdir()
+    env = {"USERPROFILE": str(tmp_path), "LOCALAPPDATA": str(tmp_path), "HERMES_DATA_DIR_SUFFIX": "-test"}
+    assert host_locations(env, platform="win32")["hermes"] == tmp_path / "hermes-test"
+    for bad in ({"LOCALAPPDATA": "relative"}, {"HERMES_DATA_DIR_SUFFIX": "/../outside"}):
+        with pytest.raises(ValueError):
+            host_locations({**env, **bad}, platform="win32")

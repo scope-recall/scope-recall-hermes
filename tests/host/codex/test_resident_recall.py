@@ -1631,9 +1631,8 @@ def _appdata_findings(relative, source):
             permitted.update(id(item) for item in value.elts)
         # These read existing locations; the exact expression cannot be repurposed to create another path.
         expressions = {
-            ("maintenance/install_hermes.py", "profile_identity", "native"): (
-                '(Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / '
-                '("hermes" + suffix) if sys.platform == "win32" else Path.home() / (".hermes" + suffix)).resolve()'
+            ("maintenance/setup_discovery.py", "native_hermes_home", "native"): (
+                'Path(environment.get("LOCALAPPDATA", "").strip() or home / "AppData" / "Local") / ("hermes" + suffix)'
             ),
             ("adapters/clients/local_endpoint.py", "_legacy_endpoints", "base"): (
                 'Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")'
@@ -1674,6 +1673,17 @@ def test_application_paths_do_not_use_redirected_appdata():
             relative = path.relative_to(root).as_posix()
             findings.extend(_appdata_findings(relative, path.read_text(encoding="utf-8")))
     assert findings == []
+
+
+def test_appdata_guard_rejects_a_different_destination_in_hermes_discovery():
+    source = (
+        "def native_hermes_home(environment, home, suffix):\n"
+        '    native = Path(environment.get("LOCALAPPDATA", "").strip() or home / "AppData" / "Local") / "store"\n'
+    )
+    assert _appdata_findings("maintenance/setup_discovery.py", source) == [
+        "maintenance/setup_discovery.py:2",
+        "maintenance/setup_discovery.py:2",
+    ]
 
 
 def test_appdata_guard_rejects_path_in_environment_allowlist():
