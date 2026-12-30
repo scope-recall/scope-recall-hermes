@@ -222,6 +222,8 @@ def test_a_pass_gives_a_waiting_writer_its_turn_between_pages(app, monkeypatch):
     _candidates(core, ctx, count)
     capture(core, ctx, "sharedtoken 提供了统一的新证据。", key="TEST-rc35/turn")
     _finish_source_work(core)
+    # Slow maintenance steps also yield for PAGE_TURN_SECONDS. Keep their elapsed time at zero.
+    monkeypatch.setattr(core, "clock", _TurnClock())
     naps = []
     monkeypatch.setattr(worker.time, "sleep", naps.append)
 

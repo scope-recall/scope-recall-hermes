@@ -36,18 +36,27 @@ class StoreMeteredClock:
         self._shift = 0.0
         self._depth = 0
         self._started = 0.0
+        self._lease_wait = 0.0
         self._lock = threading.Lock()
 
     def __call__(self) -> float:
         with self._lock:
             if self._depth:
-                return self._started + self._shift
+                return self._started + self._shift + self._lease_wait
             return _REAL_MONOTONIC() + self._shift
 
     def advance(self, seconds: float) -> None:
         """Charge explicit time spent by a fake operation without sleeping."""
         with self._lock:
             self._shift += seconds
+
+    def charge_lease_poll(self, started: float) -> None:
+        """Expose the wait while the clock is stopped. On failed admission real time already includes it."""
+        with self._lock:
+            if self._depth:
+                now = _REAL_MONOTONIC()
+                # Overlapping polls cannot put the stopped clock ahead of the wall time it will resume.
+                self._lease_wait = min(now - self._started, self._lease_wait + (now - started))
 
     def wait(self, event: threading.Event, deadline: float) -> bool:
         """Wait within a semantic deadline and a physical cap, even if a transaction stalls."""
@@ -66,6 +75,7 @@ class StoreMeteredClock:
             self._depth += 1
             if self._depth == 1:
                 self._started = _REAL_MONOTONIC()
+                self._lease_wait = 0.0
         entered = [False]
         try:
             yield entered
@@ -74,7 +84,7 @@ class StoreMeteredClock:
                 self._depth -= 1
                 if self._depth == 0:
                     if entered[0]:
-                        self._shift += self.per_operation - (_REAL_MONOTONIC() - self._started)
+                        self._shift += self.per_operation + self._lease_wait - (_REAL_MONOTONIC() - self._started)
                         self.operations += 1
 
 
@@ -88,7 +98,7 @@ class _LeasePolls:
         """Charge the actual wait for another writer's lease."""
         started = _REAL_MONOTONIC()
         time.sleep(seconds)
-        self._clock.advance(_REAL_MONOTONIC() - started)
+        self._clock.charge_lease_poll(started)
 
     def __getattr__(self, name: str):
         return getattr(time, name)

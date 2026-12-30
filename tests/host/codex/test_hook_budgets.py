@@ -13,10 +13,36 @@ import pytest
 from scope_recall.adapters.clients import CodexHookHandler, hook_entry, install_codex_scope_recall
 from scope_recall.adapters.clients import handler as handler_module
 from scope_recall.adapters.clients.handler import _TOTAL_BUDGET_S
+from scope_recall.core import storage
 from scope_recall.core.capture_inbox import replay_inbox
 
+from tests import store_clock
 from tests.host.codex.test_runtime_wiring import _runtime_payload, _write_runtime_config
 from tests.store_clock import HOOK_MARGIN_SECONDS, assert_hook_budget
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_writer_lease_polls_count_once_even_when_admission_fails(metered_store, monkeypatch, admitted):
+    clock = metered_store(0.25)
+    now = 100.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    with monkeypatch.context() as patch_clock:
+        patch_clock.setattr(store_clock, "_REAL_MONOTONIC", lambda: now)
+        patch_clock.setattr(store_clock, "time", SimpleNamespace(sleep=sleep))
+        start = clock()
+        with clock.operation() as entered:
+            storage.time.sleep(0.5)
+            storage.time.sleep(1.5)
+            assert clock() - start == 2.0
+            entered[0] = admitted
+        assert clock() - start == (2.25 if admitted else 2.0)
+        assert clock.operations == int(admitted)
+        storage.time.sleep(1.0)
+        assert clock() - start == (3.25 if admitted else 3.0)
 
 
 @pytest.fixture

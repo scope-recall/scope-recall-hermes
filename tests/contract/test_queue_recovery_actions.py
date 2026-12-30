@@ -5,7 +5,7 @@ from datetime import datetime
 
 import pytest
 from scope_recall.contracts import ContractError
-from scope_recall.core import capture_inbox, suppression
+from scope_recall.core import capture_inbox, composition, suppression
 from scope_recall.core.claims import Qualification
 from scope_recall.core.inbox_rules import deferral
 from scope_recall.maintenance import cli, doctor_store
@@ -41,8 +41,6 @@ def _inbox(core, ctx, code):
 
 
 def _command(core, ctx, tmp_path, monkeypatch):
-    import scope_recall.core as core_module
-
     config = tmp_path / "TEST-runtime.json"
     config.write_text(
         json.dumps(
@@ -63,7 +61,8 @@ def _command(core, ctx, tmp_path, monkeypatch):
             )
         )
     )
-    monkeypatch.setattr(core_module, "MemoryCore", lambda _cfg: core)
+    # Lazy imports during the command must not retain a constructor bound to this store.
+    monkeypatch.setattr(composition.SystemClock, "utc_now", lambda self: core.clock.utc_now())
     arguments = [
         str(config) if part == "<runtime-config.json>" else part for part in doctor_store._RETRY_COMMAND.split()[1:]
     ]
