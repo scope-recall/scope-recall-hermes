@@ -116,21 +116,35 @@ def _worker(plan, config_path: Path, python: str, backups: list[str], env_file: 
     command = [python, "-I", "-B", "-m", "scope_recall.runtime.worker_entry", "--config", str(config_path)]
     if env_file:
         command += ["--env-file", env_file]
-    mode = (
-        "on-demand" if json.loads(config_path.read_text(encoding="utf-8")).get("supervisor_enabled", True) else "manual"
-    )
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    mode = "on-demand" if raw.get("supervisor_enabled", True) else "manual"
     value = dict(
         mode=mode,
         command=command,
         system_registration=False,
-        explanation="Host hooks wake bounded worker passes."
-        if mode == "on-demand"
-        else "Run this command to process queued memory.",
+        explanation=_worker_explanation(mode, raw),
     )
     write_configuration(
         config_path.parent / "worker-command.json", json.dumps(value, ensure_ascii=False, indent=2) + "\n", backups
     )
     return value
+
+
+def _worker_explanation(mode: str, runtime_config: dict) -> str:
+    """How queued work is woken for this runtime config, as the operator has to set it up.
+
+    A shared store is drained by its own worker, which its own timer starts: an entry
+    never launches one for it (``runtime_wiring.launch_audience_worker`` returns before
+    launching), so naming the host hooks here would describe a wake that never comes.
+    """
+    if mode != "on-demand":
+        return "Run this command to process queued memory."
+    if runtime_config.get("binding", {}).get("installation_kind") == "shared":
+        return (
+            "Register the store's worker timer with `scope-recall autostart enable "
+            "--config <this config> --env-file <credential file>`; an entry starts no worker of its own."
+        )
+    return "Host hooks wake bounded worker passes."
 
 
 def _install(row: dict, plan, backups: list[str]) -> dict:

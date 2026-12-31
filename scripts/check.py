@@ -212,6 +212,7 @@ SUITES = {
         "tests/unit/test_storage_adapter_hardening.py",
         "tests/unit/test_hardening_regressions.py",
         "tests/unit/test_storage_and_runtime_hardening.py",
+        "tests/unit/test_shared_worker_wake_report.py",
     ],
     "contract": [
         "tests/contract/test_revision_receipts.py",

@@ -1039,6 +1039,27 @@ def _check_posix_autostart(
     report.autostart_status = registration
 
 
+def _check_shared_worker_wake(report: DoctorReport, binding) -> None:
+    """Record which registration a shared store's worker is missing, and when it costs something.
+
+    A shared store's worker is started by the store's own timer; ``launch_audience_worker``
+    returns before launching for a shared installation, so no entry hook ever drains it.
+    Without that timer queued work waits until the operator registers it, which is reported
+    as a gap only while work is queued: an idle store with nothing to drain is not degraded.
+    """
+    if binding.installation_kind != "shared":
+        return
+    record_check(
+        report,
+        "autostart",
+        "not_registered" if report.pending_work else "idle",
+        "a shared store's worker is started by its own timer; register it with `scope-recall autostart enable "
+        "--config <store>/runtime-config.json --env-file <credential-file>`; an entry starts no worker of its own",
+    )
+    if report.pending_work:
+        report.capability_gaps.append("shared_worker_no_wake")
+
+
 def _check_autostart(report: DoctorReport, binding, data_directory: Path) -> float | None:
     """Autostart registration, plus the budget state its runtime config points at.
 
@@ -1053,6 +1074,7 @@ def _check_autostart(report: DoctorReport, binding, data_directory: Path) -> flo
         control_file = data_directory / "runtime-autostart.json"
         entry = _read_control_file(control_file)
         if entry is None:
+            _check_shared_worker_wake(report, binding)
             return None
         runtime_config = load_config(entry["config_path"])
         if not _serves(runtime_config.binding, binding):

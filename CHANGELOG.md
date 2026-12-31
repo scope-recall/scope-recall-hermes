@@ -2,6 +2,10 @@
 
 ## [4.3.1.dev0]
 
+- **Shared store wake reporting.** A shared store's worker is started by its own timer, never by an entry's hooks.
+  `doctor` now records an `autostart` check for a shared binding whose store has no autostart control, and adds
+  `shared_worker_no_wake` while work is queued; the `worker-command.json` setup writes for a shared store names the
+  timer to register instead of saying host hooks wake the worker.
 - **Release & documentation CI fast-path.** Pull requests that touch only release version stamps, changelog notes, or
   markdown documentation now satisfy `ci-required` through `lint` plus manifest, release-notes, and wheel metadata
   checks without repeating the multi-OS runtime test matrix.
