@@ -55,6 +55,9 @@ PERFORMANCE_INDEXES_1138 = (
     "CREATE INDEX IF NOT EXISTS source_entry_origin ON source_events(entry_id,origin) WHERE read_blocked=0",
     "CREATE INDEX IF NOT EXISTS claim_scope_kind "
     "ON claims(scope_id,kind,claim_id,current_revision) WHERE read_blocked=0 AND suppressed=0",
+    "CREATE INDEX IF NOT EXISTS claim_suppressed_partition "
+    "ON claims(scope_id,project_id,branch_id,claim_id,subject,predicate,current_revision) "
+    "WHERE suppressed=1 AND read_blocked=0",
 )
 
 _TERMINAL_EVIDENCE_CAP = 32
@@ -782,6 +785,9 @@ STATEMENTS = (
         "CREATE INDEX IF NOT EXISTS claim_aliases ON claims(claim_id) WHERE kind='alias'",
         "CREATE INDEX IF NOT EXISTS claim_scope_kind "
         "ON claims(scope_id,kind,claim_id,current_revision) WHERE read_blocked=0 AND suppressed=0",
+        "CREATE INDEX IF NOT EXISTS claim_suppressed_partition "
+        "ON claims(scope_id,project_id,branch_id,claim_id,subject,predicate,current_revision) "
+        "WHERE suppressed=1 AND read_blocked=0",
         """CREATE TABLE claim_versions (
         claim_id TEXT NOT NULL REFERENCES claims(claim_id), revision INTEGER NOT NULL CHECK(revision>=1),
         payload_json TEXT NOT NULL CHECK(length(payload_json)<=131072 AND json_valid(payload_json)),
@@ -997,13 +1003,13 @@ def stale_header_schema(connection) -> int | None:
 
 
 def source_session_index_present(connection) -> bool:
-    """Check both optional conversation indexes without reading source rows."""
+    """Check optional conversation and suppression lookup indexes without reading source rows."""
     return (
         connection.execute(
             "SELECT count(*) FROM sqlite_master WHERE type='index' "
-            "AND name IN ('source_session','source_adoption_order')"
+            "AND name IN ('source_session','source_adoption_order','claim_suppressed_partition')"
         ).fetchone()[0]
-        == 2
+        == 3
     )
 
 
@@ -1011,6 +1017,11 @@ def ensure_source_session_index(connection):
     """Supply the optional lookup index inside a verified initialization transaction."""
     connection.execute(SOURCE_SESSION_INDEX)
     connection.execute(SOURCE_ADOPTION_ORDER_INDEX)
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS claim_suppressed_partition "
+        "ON claims(scope_id,project_id,branch_id,claim_id,subject,predicate,current_revision) "
+        "WHERE suppressed=1 AND read_blocked=0"
+    )
 
 
 def upgrade_1105(connection):

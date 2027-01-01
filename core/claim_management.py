@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 
 from ..contracts import ContractError
@@ -157,7 +158,20 @@ def health_restore_fact(tx, clock, original, head):
         if row is None:
             raise ContractError("SOURCE_MISSING", "observation_dependencies")
         tx._check(write=True).execute("INSERT INTO observations VALUES(?,?,?,?,?)", (saved.ref, saved.revision, *row))
+        _link_observation_manifest(tx, saved, json.loads(row[0]))
     return saved
+
+
+def _link_observation_manifest(tx, saved, manifest) -> None:
+    """Link all observation manifest sources into evidence_links so quarantine and deletion stay complete."""
+    from . import lineage
+
+    conn = tx._check(write=True)
+    for item in manifest:
+        ref = item.get("ref") if isinstance(item, dict) else None
+        rev = item.get("revision") if isinstance(item, dict) else None
+        if isinstance(ref, str) and type(rev) is int:
+            lineage.link(conn, "claim", saved.ref, saved.revision, ref, rev, relation="derived_from")
 
 
 def health_observation_dependencies(tx, saved, originals):
@@ -192,3 +206,4 @@ def health_observation_dependencies(tx, saved, originals):
         "INSERT INTO observations VALUES(?,?,?,?,?)",
         (saved.ref, saved.revision, json.dumps(manifest), dependency_signature(tx, manifest), confirmed),
     )
+    _link_observation_manifest(tx, saved, manifest)

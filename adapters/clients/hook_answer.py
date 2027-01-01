@@ -11,6 +11,8 @@ from typing import Any
 
 #: An embedding call's failures that its kept HTTP pool made, not the external endpoint (``server_own_vector_fault``).
 _CONNECTION_FAULTS = frozenset({"network_error", "http_protocol"})
+#: Vector timeout tokens that reflect the prompt's own deadline expiring rather than a resident-local fault.
+_DEADLINE_VECTOR_FAULTS = frozenset({"search_deadline", "embedding_deadline", "helper_request_deadline"})
 #: Capture refusals a second attempt meets again.
 _SETTLED_CAPTURE_CODES = frozenset({"SECRET_DETECTED", "INPUT_INVALID", "VERSION_CONFLICT"})
 #: How a capture says it refused a message as holding a credential: as a code, or as the rejection it returns.
@@ -186,6 +188,8 @@ def server_own_vector_fault(gap: object) -> bool:
         return False
     parts = gap.split(":")
     if len(parts) < 2 or not parts[1]:
+        return False
+    if parts[1] == "TimeoutError" and len(parts) >= 3 and parts[2] in _DEADLINE_VECTOR_FAULTS:
         return False
     if parts[1] != "AuxiliaryModelError":
         return True

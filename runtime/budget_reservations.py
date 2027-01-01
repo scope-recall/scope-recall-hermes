@@ -20,17 +20,23 @@ from .model_budget import (
 
 
 def retained_records(
-    db: sqlite3.Connection, window: tuple[int, int] | None, *, before_ns: int | None = None
+    db: sqlite3.Connection,
+    window: tuple[int, int] | None,
+    *,
+    before_ns: int | None = None,
+    include_abandoned: bool = False,
 ) -> list[dict]:
-    """Read settled uncertain records, excluding in-flight and already released calls.
+    """Read settled uncertain records, excluding in-flight and already released calls by default.
 
-    Selection uses the start time, with an exclusive cutoff. Older ledgers that
-    predate status tracking have no identifiable retained reservations.
+    When ``include_abandoned`` is true, also include ``reserved_before_network`` rows before
+    ``before_ns`` left behind when a process terminated mid-request. Selection uses the start
+    time, with an exclusive cutoff. Older ledgers that predate status tracking have no
+    identifiable retained reservations.
     """
     columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
     if not {"status", "started_ns", "model"} <= columns:
         return []
-    clauses = ["status GLOB ?"]
+    clauses = ["(status GLOB ? OR status = 'reserved_before_network')" if include_abandoned else "status GLOB ?"]
     values: list[object] = ["*" + UNKNOWN_RESERVED_SUFFIX]
     if window is not None:
         clauses.append("started_ns >= ? AND started_ns < ?")
@@ -137,7 +143,12 @@ def _route_reservations(policy, auxiliary) -> list[tuple[str, int, int]]:
 
 
 def release_unknown_reservations(
-    ledger: AuxiliaryBudgetLedger, *, before_ns: int, apply: bool = False, now_ns: int | None = None
+    ledger: AuxiliaryBudgetLedger,
+    *,
+    before_ns: int,
+    apply: bool = False,
+    now_ns: int | None = None,
+    include_abandoned: bool = False,
 ) -> dict:
     """Preview or atomically zero old retained charges in the current policy period.
 
@@ -152,9 +163,13 @@ def release_unknown_reservations(
         with ledger._write_transaction(deadline=None) as db:
             zones = prepare_budget_totals(db, ledger.policy)
             window = budget_window(ledger.policy, time.time_ns() if now_ns is None else now_ns)
-            records = retained_records(db, window, before_ns=before_ns)
+            records = retained_records(db, window, before_ns=before_ns, include_abandoned=include_abandoned)
             for row in records:
-                status = row["status"][: -len(UNKNOWN_RESERVED_SUFFIX)] + "_usage_unknown_released_by_operator"
+                status = (
+                    "abandoned_before_network_released_by_operator"
+                    if row["status"] == "reserved_before_network"
+                    else row["status"][: -len(UNKNOWN_RESERVED_SUFFIX)] + "_usage_unknown_released_by_operator"
+                )
                 db.execute(
                     "UPDATE requests SET status=?,actual_input=0,actual_output=0,charge_micro_usd=0 WHERE id=?",
                     (status, row["id"]),
@@ -170,7 +185,7 @@ def release_unknown_reservations(
         with closing(connect_readonly_sqlite(ledger.path, timeout=5.0, row_factory=None)) as db:
             db.execute("BEGIN")
             window = budget_window(ledger.policy, time.time_ns() if now_ns is None else now_ns)
-            records = retained_records(db, window, before_ns=before_ns)
+            records = retained_records(db, window, before_ns=before_ns, include_abandoned=include_abandoned)
     return dict(
         applied=apply,
         period=ledger.policy.period,

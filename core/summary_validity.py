@@ -24,6 +24,18 @@ def is_conversation_summary(version):
     return version.reason in CONVERSATION_SUMMARY_REASONS
 
 
+def _has_index(tx, name: str) -> bool:
+    """Whether an optional SQLite index is present on this connection's schema."""
+
+    def _probe() -> bool:
+        return (
+            tx._check().execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=? LIMIT 1", (name,)).fetchone()
+            is not None
+        )
+
+    return bool(tx.remembered(("index_present", name), _probe)) if hasattr(tx, "remembered") else _probe()
+
+
 def group_members(tx, group):
     """Return a bounded, ordered manifest of current conversation source versions."""
     task = group["kind"] == "task"
@@ -31,7 +43,7 @@ def group_members(tx, group):
         "episode_events ee CROSS JOIN source_events s "
         "ON s.event_id=ee.source_ref AND s.source_revision=ee.source_revision"
         if task
-        else "source_events s"
+        else ("source_events s INDEXED BY source_session" if _has_index(tx, "source_session") else "source_events s")
     )
     roles = "('user','assistant','tool')" if task else "('user','assistant')"
     origins = "'human_direct','assistant_visible','tool_observation'" if task else "'human_direct','assistant_visible'"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 from ..contracts import validate_payload
 from . import lineage
@@ -32,17 +33,50 @@ def unprocessed_ranges(tx, group):
     return gaps
 
 
-def update_progress(tx, group):
+def enqueue_completed_summary_embeds(tx, group, *, now: str | None = None) -> None:
+    """Enqueue or revive embed jobs for active parts of a completed summary group."""
+    conn = tx._check(write=True)
+    last_activity = group["last_activity"] if "last_activity" in group.keys() else None
+    available_at = now or last_activity or datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    conn.execute(
+        "INSERT INTO work_items(work_type,subject_ref,subject_revision,scope_id,project_id,branch_id,"
+        "available_at) "
+        "SELECT 'embed',p.claim_ref,p.claim_revision,c.scope_id,c.project_id,c.branch_id,? "
+        "FROM summary_parts p "
+        "JOIN claims c ON c.claim_id=p.claim_ref AND c.current_revision=p.claim_revision "
+        "JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
+        "WHERE p.group_key=? AND p.generation=? AND p.coverage_json!='[]' "
+        "AND v.state='active' AND c.read_blocked=0 AND c.suppressed=0 "
+        "AND NOT EXISTS(SELECT 1 FROM object_blocks b "
+        "WHERE b.object_kind='claim' AND b.object_ref=c.claim_id "
+        "AND (b.read_blocked=1 OR b.suppressed=1)) "
+        "AND NOT EXISTS(SELECT 1 FROM restored_absence_blocks a "
+        "WHERE a.object_kind='claim' AND a.object_ref=c.claim_id) "
+        "ON CONFLICT(work_type,subject_ref,subject_revision) DO UPDATE SET "
+        "state='pending',attempt=0,available_at=excluded.available_at,"
+        "lease_owner=NULL,lease_until=NULL,last_error_code=NULL "
+        "WHERE (work_items.state='obsolete' "
+        "AND (work_items.last_error_code IS NULL "
+        "OR work_items.last_error_code IN ('summary_in_progress','authority_revoked'))) "
+        "OR (work_items.state='failed' AND work_items.last_error_code='summary_in_progress')",
+        (available_at, group["group_key"], group["generation"]),
+    )
+
+
+def update_progress(tx, group, *, now: str | None = None):
     """Persist traversal progress from completed ranges, including reused parts."""
     gaps = unprocessed_ranges(tx, group)
     members = json.loads(group["manifest_json"])
     covered = sum(m["total"] for m in members) - sum(end - start for _i, start, end in gaps)
     next_offset = gaps[0][0] if gaps else len(members)
     state = "pending" if gaps else "complete"
-    tx._check(write=True).execute(
+    conn = tx._check(write=True)
+    conn.execute(
         "UPDATE summary_groups SET covered_units=?,next_offset=?,state=?,failure=NULL WHERE group_key=?",
         (covered, next_offset, state, group["group_key"]),
     )
+    if state == "complete":
+        enqueue_completed_summary_embeds(tx, group, now=now)
     return dict(group, covered_units=covered, next_offset=next_offset, state=state)
 
 
@@ -180,4 +214,4 @@ def reuse_completed_parts(tx, previous, group, *, now):
                 row["ordinal"],
             ),
         )
-    return update_progress(tx, group)
+    return update_progress(tx, group, now=now)

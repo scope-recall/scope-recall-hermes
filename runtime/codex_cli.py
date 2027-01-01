@@ -865,6 +865,9 @@ class CodexCliConsolidationAdapter:
         except (ValueError, sqlite3.Error) as exc:
             kind = "budget_exhausted" if str(exc) == "budget_exhausted_or_meter_breach" else "budget_unavailable"
             pending = AuxiliaryModelError(kind)
+        except TimeoutError:
+            status = "timeout"
+            pending = AuxiliaryModelError("timeout")
         except (OSError, subprocess.SubprocessError):
             pending = AuxiliaryModelError("codex_start_failed")
         finally:

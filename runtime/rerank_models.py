@@ -405,6 +405,14 @@ class CompositeGatekeeper(GatekeeperPort):
         """Whether a runtime-wired auto gate currently has no provisioned local or remote backend."""
         return self._runtime_auto_fallback and self._mode == "auto" and not self.has_provisioned_backend
 
+    @property
+    def prefers_local_scorer(self) -> bool:
+        """Whether this gatekeeper resolves auto/reranker queries locally via ONNX rather than a slow network call."""
+        if self._mode not in {"auto", "reranker"} or self._local_scorer is None:
+            return False
+        available = getattr(self._local_scorer, "is_available", None)
+        return not callable(available) or bool(available())
+
     def evaluate(self, request: GatekeeperRequest, *, remaining_seconds: float) -> GatekeeperVerdict:
         """Apply one model attempt at most, falling back to clues within the same recall."""
         start = monotonic()

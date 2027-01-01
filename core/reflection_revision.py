@@ -63,7 +63,14 @@ def revise_observation(tx, clock, head, value, source):
             occurred_at=source.event["occurred_at"],
         )
     )
-    tx._check().execute(
+    from . import lineage
+
+    conn = tx._check(write=True)
+    for member in members:
+        lineage.link(
+            conn, "claim", saved.ref, saved.revision, member["ref"], member["revision"], relation="derived_from"
+        )
+    conn.execute(
         "INSERT INTO observations VALUES(?,?,?,?,1)",
         (saved.ref, saved.revision, json.dumps(members), dependency_signature(tx, members)),
     )

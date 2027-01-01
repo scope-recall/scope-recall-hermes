@@ -5,13 +5,13 @@ reading resumes where the last one stopped (``transcript.Cursor``)."""
 
 from __future__ import annotations
 
-import json
 import sqlite3
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from scope_recall.contracts import ContractError
+from scope_recall.core.file_lock import advisory_file_lock
 from scope_recall.core.private import parse_recording_command
 
 from ..host_profiles import HOSTS
@@ -50,6 +50,9 @@ class RecordLines:
     lines: list[tuple[int, transcript.Said | None]]
     through: int | None = None
     outcomes: dict[str, int] = field(default_factory=dict)
+    allow_inbox_fallback: bool = False
+    stopped_on_error: bool = False
+    require_persisted: bool = False
 
     @classmethod
     def from_dsh(cls, payload: dict[str, Any]) -> RecordLines:
@@ -103,7 +106,6 @@ class RecordReader:
         remote: RecordLines | None = None,
         closed_reply: tuple[str, str] | None = None,
         reply_line: tuple[str, str] | None = None,
-        local_record_path: Path | None = None,
     ) -> None:
         """Record what the session record shows was said since the last read (see ``transcript``).
 
@@ -114,6 +116,53 @@ class RecordReader:
         and the words of its reply (``session_marks.close_turn``); ``reply_line`` the line of ``remote`` holding the
         reply a dsh Stop stored, and its turn: that line is held as the reply under the turn's key, not by its words.
         """
+        home = (
+            self._hook.config.home
+            if isinstance(self._hook.config, SharedClientConfig)
+            else self._hook.config.data_directory
+        )
+        # Serialize local cursor read/save with background ledger replay so a slower pass cannot regress the cursor.
+        with ExitStack() as stack:
+            if remote is None:
+                try:
+                    stack.enter_context(
+                        advisory_file_lock(
+                            home / "scope-recall" / "transcript-replay.lock",
+                            timeout_seconds=min(0.5, max(0.0, self._hook.remaining(deadline))),
+                        )
+                    )
+                except TimeoutError:
+                    self._hook.note("session_record_replay_busy")
+                    return
+                except OSError:
+                    self._hook.note(
+                        self._hook.diagnostics.last_reason or "session_record_unavailable",
+                        gaps=("capture_gap:session_record_unavailable",),
+                    )
+                    return
+            self._read_unlocked(
+                session_id,
+                audience,
+                payload,
+                deadline,
+                remote=remote,
+                closed_reply=closed_reply,
+                reply_line=reply_line,
+                home=home,
+            )
+
+    def _read_unlocked(
+        self,
+        session_id: str,
+        audience,
+        payload: dict[str, Any],
+        deadline: float,
+        *,
+        remote: RecordLines | None,
+        closed_reply: tuple[str, str] | None,
+        reply_line: tuple[str, str] | None,
+        home,
+    ) -> None:
         cursor = None
         workbuddy = self._hook.host == "workbuddy"
         if remote is not None:
@@ -126,21 +175,17 @@ class RecordReader:
                     gaps=("capture_gap:session_record_unavailable",),
                 )
                 return
-            cursor = transcript.Cursor(
-                self._hook.config.home
-                if isinstance(self._hook.config, SharedClientConfig)
-                else self._hook.config.data_directory,
-                session_id,
-                record,
-            )
-            start = cursor.load()
+            cursor = transcript.Cursor(home, session_id, record)
+            is_codex = self._hook.host == "codex"
+            start, directory, openers = cursor.snapshot(require_openers_tracked=is_codex)
             try:
                 lines = transcript.read(
                     record,
                     start,
                     rows=transcript.PARSERS[self._hook.host],
-                    directory=cursor.directory(),
+                    directory=directory,
                     session_id=session_id if self._hook.host == "minimax-code" else None,
+                    openers=openers if is_codex else None,
                 )
             except (OSError, ValueError):
                 self._hook.note(
@@ -149,8 +194,6 @@ class RecordReader:
                 )
                 return
         page = lines if isinstance(lines, transcript.RecordPage) else None
-        codex_source = record if remote is None else local_record_path
-        lines = _codex_named_lines(codex_source if self._hook.host == "codex" else None, lines)
         if self._hook.host in {"claude-code", "minimax-code"}:
             # Read here or sent by a client on another machine, of any version: the record keeps host-injected
             # reminders and notices in a person's message, and they are not the person's.
@@ -168,7 +211,7 @@ class RecordReader:
             self._hook._host_working_dir,
             getattr(self._hook, "_project_identity", "local"),
         )
-        if said:
+        if said and not (remote is not None and remote.require_persisted):
             try:
                 held = self._already_held(session_id, audience, said, turns, replied, deadline, hook_project)
             except (ContractError, OSError, RuntimeError, sqlite3.Error) as exc:
@@ -176,6 +219,8 @@ class RecordReader:
                 self._hook.diagnostics.capture_error_type = type(exc).__name__
                 if isinstance(exc, ContractError):
                     self._hook.diagnostics.note_capture_error(exc.code)
+                if remote is not None:
+                    remote.stopped_on_error = True
                 self._hook.note("session_record_check_failed")
                 return
         known = {entry.entry_id for entry, stored in zip(said, held) if stored}
@@ -193,7 +238,9 @@ class RecordReader:
         if remote is not None:
             remote.through = position
         elif position != start and cursor is not None:
-            cursor.save(position, directory=page.directory_at(position) if page is not None else None)
+            directory = page.directory_at(position) if page is not None else None
+            openers = page.openers_at(position) if page is not None and page.tracks_openers else None
+            cursor.save(position, directory=directory, openers=openers)
 
     def _capture_lines(self, session_id, audience, lines, known, keys, until, remote=None) -> int | None:
         """Capture unheld record entries within ``until`` and restore the hook's project context afterward."""
@@ -211,6 +258,8 @@ class RecordReader:
                         break
                     bound = self._bind_entry(entry, audience, hook_project)
                     if bound is None:
+                        if remote is not None:
+                            remote.stopped_on_error = True
                         break
                     event = self._recorded_event(session_id, entry, turns, replied)
                     origin = "human_direct" if entry.role == "user" else "assistant_visible"
@@ -222,6 +271,8 @@ class RecordReader:
                         entry.private_spans_removed,
                         remote=remote,
                     ):
+                        if remote is not None:
+                            remote.stopped_on_error = True
                         break
                 position = end
         finally:
@@ -240,7 +291,9 @@ class RecordReader:
             occurred_at=entry.occurred_at,
             recorded_at=self._hook.clock.utc_now(),
         )
-        if self._hook.host == "antigravity" or (self._hook.host == "codex" and entry.native_occurrence):
+        if self._hook.host == "antigravity" or (
+            self._hook.host == "codex" and (entry.native_occurrence or (entry.role == "user" and entry.prompt_id))
+        ):
             key = self._key(session, entry, turns, replied)
             if key is None:
                 raise ContractError("IDENTITY_UNBOUND", "native_source_key")
@@ -338,24 +391,84 @@ class RecordReader:
     def _captured_for_good(self, context, audience, event, deadline: float, removed: int = 0, *, remote=None) -> bool:
         """Capture one record message; False when it may succeed later and the read must stop here."""
         diagnostics = self._hook.diagnostics
-        diagnostics.capture_disposition = diagnostics.capture_error_code = diagnostics.capture_error_type = None
+        diagnostics.capture_disposition = diagnostics.capture_error_code = diagnostics.capture_error_detail = (
+            diagnostics.capture_error_type
+        ) = None
+        diagnostics.capture_stage = "ingress"
+        diagnostics.capture_durability = "not_persisted"
         gaps = (f"private_spans_removed:{removed}", "private_content_omitted") if removed else ()
         if gaps:
             event["capture_state"] = "partial"
         # Pass the remaining page window so multi-segment assistant drafts are not cut off by the 1 s prompt cap.
-        self._hook.capture(
-            context,
-            audience,
-            event,
-            deadline=deadline,
-            via_inbox=False,
-            gaps=gaps,
-            wait=max(_RECORD_CAPTURE_MIN_S, self._hook.remaining(deadline)),
-        )
+        # When remote inbox fallback is enabled, cap the direct write probe so writer-lease contention leaves
+        # enough room for inbox/staging fallback and subsequent lines in the same batch.
+        remaining = self._hook.remaining(deadline)
+        direct_wait = max(_RECORD_CAPTURE_MIN_S, remaining)
+        skip_direct = False
+        if remote is not None and remote.allow_inbox_fallback:
+            if remote.outcomes.get("queued"):
+                if remaining <= 0.6:
+                    skip_direct = True
+                else:
+                    direct_wait = min(0.15, max(0.05, remaining - 0.35))
+            else:
+                direct_wait = min(max(0.2, remaining - 0.5), 0.75)
+        attempted = False
+        if not skip_direct:
+            attempted = True
+            self._hook.capture(
+                context,
+                audience,
+                event,
+                deadline=deadline,
+                via_inbox=False,
+                gaps=gaps,
+                wait=direct_wait,
+            )
+        if (
+            remote is not None
+            and remote.allow_inbox_fallback
+            and (
+                skip_direct
+                or (
+                    not diagnostics.capture_settled
+                    and diagnostics.capture_error_code in {"STORAGE_UNAVAILABLE", "DEADLINE_EXCEEDED"}
+                )
+            )
+            and self._hook.remaining(deadline) > 0.02
+        ):
+            direct_busy = not skip_direct and diagnostics.capture_error_code in {
+                "STORAGE_UNAVAILABLE",
+                "DEADLINE_EXCEEDED",
+            }
+            inbox_wait = (
+                min(0.05, max(0.0, self._hook.remaining(deadline)))
+                if (direct_busy or remote.outcomes.get("queued"))
+                else min(max(0.05, self._hook.remaining(deadline)), 0.75)
+            )
+            diagnostics.capture_disposition = diagnostics.capture_error_code = diagnostics.capture_error_detail = (
+                diagnostics.capture_error_type
+            ) = None
+            diagnostics.capture_stage = "ingress"
+            diagnostics.capture_durability = "not_persisted"
+            attempted = True
+            self._hook.capture(
+                context,
+                audience,
+                event,
+                deadline=deadline,
+                via_inbox=True,
+                gaps=gaps,
+                wait=inbox_wait,
+            )
+            if diagnostics.capture_disposition in {"inserted", "duplicate", "queued"}:
+                diagnostics.capture_error_code = diagnostics.capture_error_detail = diagnostics.capture_error_type = (
+                    None
+                )
         if remote is not None:
             outcome = diagnostics.capture_disposition or diagnostics.capture_error_detail or "unavailable"
             remote.outcomes[outcome] = remote.outcomes.get(outcome, 0) + 1
-        return diagnostics.capture_settled
+        return attempted and diagnostics.capture_settled
 
 
 def _person_words(entry: transcript.Said | None, host: str = "claude-code") -> transcript.Said | None:
@@ -369,32 +482,3 @@ def _person_words(entry: transcript.Said | None, host: str = "claude-code") -> t
     if text == entry.text:
         return entry
     return replace(entry, text=text) if text.strip() else None
-
-
-def _codex_named_lines(record, lines):
-    """Join the existing prompt key only to the turn's first actual native user id."""
-    if record is None:
-        return lines
-    try:
-        if record.stat().st_size > transcript.READ_BYTES:
-            raise ValueError("record exceeds native binding allowance")
-        parsed_rows = []
-        for raw_line in record.read_text(encoding="utf-8-sig").splitlines():
-            if not raw_line.strip():
-                continue
-            try:
-                parsed_rows.append(json.loads(raw_line))
-            except ValueError:
-                continue
-        openers = transcript.codex_openers(parsed_rows)
-    except (OSError, ValueError, TypeError):
-        return [(end, replace(entry, native_occurrence=False) if entry is not None else None) for end, entry in lines]
-    return [
-        (
-            end,
-            replace(entry, prompt_id=openers.get(entry.entry_id))
-            if entry is not None and entry.native_occurrence
-            else entry,
-        )
-        for end, entry in lines
-    ]

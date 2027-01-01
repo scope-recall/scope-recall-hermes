@@ -17,6 +17,7 @@ from . import session_brief as briefing
 from .claims import statement_key
 from .entry_control import context_fence
 from .recall_budget import canonical_render_json, estimate_tokens
+from .recall_channels import candidate_sql_cutoff, candidate_sql_interrupted
 from .retrieval import SearchContext, SearchLimits
 from .review_policy import PENDING, PENDING_OBSERVATION
 from .secret_patterns import contains_secret_like_text, structure_contains_secret_like_text
@@ -104,9 +105,10 @@ def _notice_identity(kind, ref, revision, key, replacement, claim, value, inspec
         return [key.rsplit("@", 1)[0], replacement.ref, statement_key(claim.payload)]
     if value:
         return [replacement.ref, replacement.revision, value]
-    if key == "object" or kind == "claim":
-        return [kind, ref, "withdrawn"]
-    return [kind, ref, key, "withdrawn"]
+    # Multiple withdrawn claims supported by the same delivered event revision render the exact same
+    # withdrawal line; sharing one per-revision withdrawal identity lets _select_notices coalesce them
+    # into one notice while preserving distinct notices for distinct delivered revisions and acking all keys.
+    return [kind, ref, revision, "withdrawn"]
 
 
 def _make_notice(tx, row, key, replacement):
@@ -522,32 +524,33 @@ def prepare(core, context, text, *, brief=None, entry_fence=None, request_id=Non
         brief.setdefault("_log_allowed", mode is None)
         batch = None if paused else briefing.visibility_batch(tx, search)
         # Compaction discards the old context and its notice targets together.
-        notices = (
-            []
-            if paused or brief["_compact"]
-            else _notices(
-                tx,
-                search,
-                min(NOTICE_TOKEN_CAP, core.config.injection_token_cap),
-                batch=batch,
-                reveal=mode != "full",
-                style=core.config.injection_format,
+        with candidate_sql_cutoff(tx, lambda: core.clock.monotonic() >= search.deadline, steps=25_000):
+            notices = (
+                []
+                if paused or brief["_compact"]
+                else _notices(
+                    tx,
+                    search,
+                    min(NOTICE_TOKEN_CAP, core.config.injection_token_cap),
+                    batch=batch,
+                    reveal=mode != "full",
+                    style=core.config.injection_format,
+                )
             )
-        )
-        notice_text = "\n".join(["Memory updates:", *(n["text"] for n in notices)]) if notices else ""
-        left = None if core.config.session_token_cap is None else max(0, core.config.session_token_cap - used)
-        limit = core.config.injection_token_cap - _tokens(notice_text) - (1 if notice_text else 0)
-        exhausted = left is not None and left <= 0
-        if left is not None:
-            limit = min(limit, left)
-        if paused:
-            text = ""
-            brief.update(text="", items=[], tokens=0, _lines=[], _deliver=False)
-        elif mode == "full":
-            brief["_discarded"] = bool(brief["text"] or _question(text)[1])
-            text = private.notice_for_mode("full") or ""
-            brief.update(text="", items=[], tokens=0, _lines=[], _deliver=False)
-        ordinary, items, reason = _fit(text, brief, max(0, limit), tx, search, batch, core.config.injection_format)
+            notice_text = "\n".join(["Memory updates:", *(n["text"] for n in notices)]) if notices else ""
+            left = None if core.config.session_token_cap is None else max(0, core.config.session_token_cap - used)
+            limit = core.config.injection_token_cap - _tokens(notice_text) - (1 if notice_text else 0)
+            exhausted = left is not None and left <= 0
+            if left is not None:
+                limit = min(limit, left)
+            if paused:
+                text = ""
+                brief.update(text="", items=[], tokens=0, _lines=[], _deliver=False)
+            elif mode == "full":
+                brief["_discarded"] = bool(brief["text"] or _question(text)[1])
+                text = private.notice_for_mode("full") or ""
+                brief.update(text="", items=[], tokens=0, _lines=[], _deliver=False)
+            ordinary, items, reason = _fit(text, brief, max(0, limit), tx, search, batch, core.config.injection_format)
         output = "\n\n".join(part for part in (notice_text, ordinary) if part)
         brief["_injection"] = {
             "text": output,
@@ -594,10 +597,11 @@ def _valid(tx, clock, context, brief, *, deadline=None):
     if cap is not None and injection["ordinary_tokens"] > max(0, cap - _usage(tx, context)):
         return False
     batch = briefing.visibility_batch(tx, search)
-    for item in injection["items"]:
-        if not _item_live(tx, search, item, batch):
-            return False
-    return _notices_valid(tx, search, brief, batch, mode != "full")
+    with candidate_sql_cutoff(tx, lambda: clock.monotonic() >= search.deadline, steps=25_000):
+        for item in injection["items"]:
+            if not _item_live(tx, search, item, batch):
+                return False
+        return _notices_valid(tx, search, brief, batch, mode != "full")
 
 
 def _record(tx, clock, context, brief):
@@ -646,7 +650,11 @@ def _release_refusal(tx, clock, context, brief, entry_fence, *, deadline=None):
 
 def delivery_failure_reason(exc: Exception) -> str:
     """Classify a failed injection check without persisting errors or payloads."""
-    if isinstance(exc, TimeoutError) or isinstance(exc, ContractError) and exc.code == "DEADLINE_EXCEEDED":
+    if (
+        isinstance(exc, TimeoutError)
+        or (isinstance(exc, ContractError) and exc.code == "DEADLINE_EXCEEDED")
+        or (isinstance(exc, sqlite3.OperationalError) and candidate_sql_interrupted(exc))
+    ):
         return "deadline_exceeded"
     sqlite_code = getattr(exc, "sqlite_errorcode", 0) if isinstance(exc, sqlite3.Error) else 0
     if isinstance(exc, TruthWriterBusyError) or (sqlite_code & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:

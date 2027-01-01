@@ -15,6 +15,7 @@ sends no conversation id at all, so its mutations are refused.
 from __future__ import annotations
 
 import functools
+import sqlite3
 import threading
 import uuid
 from dataclasses import replace
@@ -39,6 +40,8 @@ from scope_recall.core.handoff import tool_schemas as handoff_schemas
 from scope_recall.core.native_review import review_claim_schema, submit_review_claim
 from scope_recall.core.read_views import DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_ITEMS
 from scope_recall.core.trace import TRACE_GUIDANCE, fence_trace_epoch
+from scope_recall.core.truth_connection import TruthDatabaseConnectionError
+from scope_recall.core.writer_lease import TruthWriterBusyError
 
 from ...host_registry import HOSTS
 from ..runtime_wiring import (
@@ -49,6 +52,7 @@ from ..runtime_wiring import (
     RECALL_TOOL_GUIDANCE,
     REVISE_GUIDANCE,
     STATUS_GUIDANCE,
+    recall_log_policy_for,
 )
 from ..shared_entries import attachment_path
 from ..tool_common import (
@@ -189,6 +193,10 @@ def _refusals_said(method):
             return method(*args, **kwargs)
         except ContractError as exc:
             raise ToolError(str(exc)) from exc
+        except TimeoutError as exc:
+            raise ToolError("DEADLINE_EXCEEDED: storage") from exc
+        except (sqlite3.Error, TruthDatabaseConnectionError, TruthWriterBusyError, OSError) as exc:
+            raise ToolError("STORAGE_UNAVAILABLE: storage") from exc
 
     return tool
 
@@ -256,9 +264,10 @@ class CodexMCPServer:
             Path(trusted_runtime_config_path) if trusted_runtime_config_path is not None else None
         )
         self._binding_lock = threading.RLock()
+        self._active_lease = threading.local()
         self._live_cache: tuple[tuple, SharedClientConfig, CodexRuntimeAudience] | None = None
-        self._retired_runtimes: list[TrustedHostRuntime] = []
-        self._retired_cores: list[MemoryCore] = []
+        self._inflight_cores: dict[int, int] = {}
+        self._retired_pending: dict[int, tuple[TrustedHostRuntime | None, MemoryCore | None]] = {}
         self._runtime_stamp: tuple = file_stamp(self._trusted_runtime_config_path)
         if host_runtime is None:
             # With no CLI override, attach_trusted_host_runtime checks only
@@ -288,7 +297,10 @@ class CodexMCPServer:
         elif core is not None:
             self.core = core
         else:
-            self.core = MemoryCore(CoreConfig(config.to_binding()))
+            binding = config.to_binding()
+            self.core = MemoryCore(
+                CoreConfig(binding, recall_log_policy=recall_log_policy_for(trusted_runtime_config_path, binding))
+            )
         self.session_id = f"mcp-server:{uuid.uuid4().hex}"
         self.context = trusted_context(
             config,
@@ -315,7 +327,7 @@ class CodexMCPServer:
             if name in _MUTATIONS and not profile.native_write_witness:
                 continue
             self.server.tool(name=name, description=description, annotations=hints, structured_output=True)(
-                _refusals_said(getattr(self, name))
+                _refusals_said(self._leased_tool(getattr(self, name)))
             )
             # mcp 2.1 builds argument models from signatures with Pydantic's
             # default ``extra=ignore``.  Public tools must reject forged
@@ -329,6 +341,95 @@ class CodexMCPServer:
             tool.parameters = host_schema(tool.parameters)
 
     # -- trusted binding -------------------------------------------------
+
+    @staticmethod
+    def _close_retired(runtime: TrustedHostRuntime | None, core: MemoryCore | None) -> None:
+        if runtime is not None:
+            try:
+                runtime.close()
+            except Exception:  # noqa: BLE001 - best-effort retired runtime cleanup
+                pass
+        elif core is not None:
+            diagnostics = getattr(core, "recall_diagnostics", None)
+            if diagnostics is not None:
+                try:
+                    diagnostics.close(timeout=1.0)
+                except Exception:  # noqa: BLE001 - best-effort retired diagnostics cleanup
+                    pass
+
+    @property
+    def core(self) -> MemoryCore:
+        """Return this call's pinned core while inside a leased tool, or the server's active core."""
+        lease = getattr(self, "_active_lease", None)
+        leased = getattr(lease, "core", None) if lease is not None else None
+        return leased if leased is not None else self._core
+
+    @core.setter
+    def core(self, value: MemoryCore) -> None:
+        self._core = value
+
+    def _pin_current_core_locked(self) -> list[tuple[TrustedHostRuntime | None, MemoryCore | None]]:
+        """Transfer the calling thread's tool lease to ``self._core`` under ``_binding_lock``."""
+        to_close: list[tuple[TrustedHostRuntime | None, MemoryCore | None]] = []
+        lease = getattr(self, "_active_lease", None)
+        if lease is None or not getattr(lease, "active", False):
+            return to_close
+        prev = getattr(lease, "core", None)
+        current = self._core
+        if prev is current:
+            return to_close
+        if prev is not None:
+            prev_id = id(prev)
+            remaining = self._inflight_cores.get(prev_id, 1) - 1
+            if remaining <= 0:
+                self._inflight_cores.pop(prev_id, None)
+                retired = self._retired_pending.pop(prev_id, None)
+                if retired is not None:
+                    to_close.append(retired)
+            else:
+                self._inflight_cores[prev_id] = remaining
+        if current is not None:
+            cur_id = id(current)
+            self._inflight_cores[cur_id] = self._inflight_cores.get(cur_id, 0) + 1
+        lease.core = current
+        return to_close
+
+    def _leased_tool(self, fn):
+        """Pin the active core/runtime during each tool invocation so retired hot-reloads close once drained."""
+
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            lock = getattr(self, "_binding_lock", None)
+            lease = getattr(self, "_active_lease", None)
+            outer = lease is not None and not getattr(lease, "active", False)
+            if lock is not None and outer and lease is not None:
+                with lock:
+                    lease.active = True
+                    lease.core = None
+                    self._pin_current_core_locked()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                to_close: list[tuple[TrustedHostRuntime | None, MemoryCore | None]] = []
+                if lock is not None and outer and lease is not None:
+                    with lock:
+                        pinned = getattr(lease, "core", None)
+                        lease.core = None
+                        lease.active = False
+                        if pinned is not None:
+                            pinned_id = id(pinned)
+                            remaining = self._inflight_cores.get(pinned_id, 1) - 1
+                            if remaining <= 0:
+                                self._inflight_cores.pop(pinned_id, None)
+                                retired = self._retired_pending.pop(pinned_id, None)
+                                if retired is not None:
+                                    to_close.append(retired)
+                            else:
+                                self._inflight_cores[pinned_id] = remaining
+                for rt, core in to_close:
+                    self._close_retired(rt, core)
+
+        return wrapped
 
     def _workspace_root(self) -> str | None:
         return str(self.workspace) if self.workspace is not None else None
@@ -344,15 +445,18 @@ class CodexMCPServer:
             paths.append(remote_server_config_path(config.home))
         return file_stamp(*paths)
 
-    def _sync_live_runtime(self, fresh: SharedClientConfig, audience: CodexRuntimeAudience) -> None:
+    def _sync_live_runtime(
+        self, fresh: SharedClientConfig, audience: CodexRuntimeAudience
+    ) -> list[tuple[TrustedHostRuntime | None, MemoryCore | None]]:
         """Hot-swap the owned core/runtime when disk grants or runtime-config.json change."""
         new_binding = fresh.to_binding()
         rc_stamp = file_stamp(self._trusted_runtime_config_path)
-        binding_changed = new_binding != self.core.storage.binding
+        binding_changed = new_binding != self._core.storage.binding
         runtime_changed = rc_stamp != self._runtime_stamp
         self.config = fresh
+        to_close: list[tuple[TrustedHostRuntime | None, MemoryCore | None]] = []
         if not binding_changed and not runtime_changed:
-            return
+            return to_close
         if self._owns_core:
             workspace_root = self._workspace_root()
             partition_context = trusted_context(
@@ -372,15 +476,28 @@ class CodexMCPServer:
                 project_id=partition_context.project_id,
                 branch_id=partition_context.branch_id,
             )
-            new_core = new_runtime.core if new_runtime is not None else MemoryCore(CoreConfig(new_binding))
-            # Defer closing swapped-out instances until server.close() so concurrent in-flight requests stay safe.
-            if self._owns_host_runtime and self._host_runtime is not None:
-                self._retired_runtimes.append(self._host_runtime)
-            elif self.core is not None:
-                self._retired_cores.append(self.core)
+            new_core = (
+                new_runtime.core
+                if new_runtime is not None
+                else MemoryCore(
+                    CoreConfig(
+                        new_binding,
+                        recall_log_policy=recall_log_policy_for(self._trusted_runtime_config_path, new_binding),
+                    )
+                )
+            )
+            old_runtime = self._host_runtime if self._owns_host_runtime else None
+            old_core = self._core if old_runtime is None else None
+            old_key = id(self._core) if self._core is not None else None
             self._host_runtime = new_runtime
-            self.core = new_core
+            self._core = new_core
             self._runtime_stamp = rc_stamp
+            to_close.extend(self._pin_current_core_locked())
+            if old_key is not None and (old_runtime is not None or old_core is not None):
+                if self._inflight_cores.get(old_key, 0) > 0:
+                    self._retired_pending[old_key] = (old_runtime, old_core)
+                else:
+                    to_close.append((old_runtime, old_core))
         self.context = replace(
             trusted_context(
                 fresh,
@@ -391,44 +508,52 @@ class CodexMCPServer:
             ),
             subject_resolver=self._subject_resolver_for(fresh),
         )
+        return to_close
 
     def _live_binding(self) -> tuple[CodexInstallationConfig | SharedClientConfig, CodexRuntimeAudience]:
         """Re-read a shared entry's grants on disk change so revocations, scope edits and detaches apply immediately."""
         if not isinstance(self.config, SharedClientConfig) or not hasattr(self, "_binding_lock"):
             return self.config, self.audience
-        with self._binding_lock:
-            current_stamp = self._live_stamp(self.config)
-            if (
-                self._live_cache is not None
-                and self._live_cache[0] == current_stamp
-                and getattr(self, "_initial_audience", self.audience) is self.audience
-            ):
-                return self._live_cache[1], self._live_cache[2]
-            reload_host = self.config.manifest.entry_host or self.config.host
-            try:
-                if self._remote and HOSTS[reload_host].integration == "hook":
-                    fresh = load_remote_client(self.config.home, reload_host, require_capture=False)
-                else:
-                    fresh = load_shared_client(self.config.home, reload_host, require_capture=False)
-            except CodexConfigError as exc:
-                self._live_cache = None
-                raise ContractError("ACCESS_DENIED", "entry_unavailable") from exc
-            if reload_host != self.config.host:
-                fresh = replace(fresh, host=self.config.host)
-            audience = resolve_runtime_audience(fresh, self._workspace_root())
-            narrowed = getattr(self, "_initial_audience", self.audience) is not self.audience
-            if narrowed:
-                audience = replace(
-                    audience,
-                    allowed_scope_ids=audience.allowed_scope_ids & self.audience.allowed_scope_ids,
-                    writable_scope_ids=audience.writable_scope_ids & self.audience.writable_scope_ids,
-                )
-            if audience.capability_gaps or not audience.allowed_scope_ids:
-                self._live_cache = None
-                raise ContractError("ACCESS_DENIED", "entry_scope_revoked")
-            self._sync_live_runtime(fresh, audience)
-            self._live_cache = None if narrowed else (self._live_stamp(fresh), fresh, audience)
-            return fresh, audience
+        to_close: list[tuple[TrustedHostRuntime | None, MemoryCore | None]] = []
+        try:
+            with self._binding_lock:
+                current_stamp = self._live_stamp(self.config)
+                if (
+                    self._live_cache is not None
+                    and self._live_cache[0] == current_stamp
+                    and getattr(self, "_initial_audience", self.audience) is self.audience
+                ):
+                    to_close.extend(self._pin_current_core_locked())
+                    return self._live_cache[1], self._live_cache[2]
+                reload_host = self.config.manifest.entry_host or self.config.host
+                try:
+                    if self._remote and HOSTS[reload_host].integration == "hook":
+                        fresh = load_remote_client(self.config.home, reload_host, require_capture=False)
+                    else:
+                        fresh = load_shared_client(self.config.home, reload_host, require_capture=False)
+                except CodexConfigError as exc:
+                    self._live_cache = None
+                    raise ContractError("ACCESS_DENIED", "entry_unavailable") from exc
+                if reload_host != self.config.host:
+                    fresh = replace(fresh, host=self.config.host)
+                audience = resolve_runtime_audience(fresh, self._workspace_root())
+                narrowed = getattr(self, "_initial_audience", self.audience) is not self.audience
+                if narrowed:
+                    audience = replace(
+                        audience,
+                        allowed_scope_ids=audience.allowed_scope_ids & self.audience.allowed_scope_ids,
+                        writable_scope_ids=audience.writable_scope_ids & self.audience.writable_scope_ids,
+                    )
+                if audience.capability_gaps or not audience.allowed_scope_ids:
+                    self._live_cache = None
+                    raise ContractError("ACCESS_DENIED", "entry_scope_revoked")
+                to_close.extend(self._sync_live_runtime(fresh, audience))
+                to_close.extend(self._pin_current_core_locked())
+                self._live_cache = None if narrowed else (self._live_stamp(fresh), fresh, audience)
+                return fresh, audience
+        finally:
+            for rt, core in to_close:
+                self._close_retired(rt, core)
 
     def _subject_resolver_for(self, config: CodexInstallationConfig | SharedClientConfig):
         if not isinstance(config, SharedClientConfig) or not hasattr(self, "_binding_lock"):
@@ -452,8 +577,9 @@ class CodexMCPServer:
         config, audience = self._live_binding()
         if not isinstance(self.config, SharedClientConfig) and not self._remote and origin == self.context.actor_origin:
             return self.context
-        if self._host_runtime is not None:
-            self._host_runtime.rebind_session(self.session_id, audience.allowed_scope_ids)
+        host_runtime = self._host_runtime
+        if host_runtime is not None:
+            host_runtime.rebind_session(self.session_id, audience.allowed_scope_ids)
         return replace(
             trusted_context(
                 config,
@@ -495,8 +621,9 @@ class CodexMCPServer:
         config, audience = self._live_binding()
         if mutation and isinstance(config, SharedClientConfig) and not audience.writable_scope_ids:
             raise ContractError("ACCESS_DENIED", "writable_scope")
-        if self._host_runtime is not None:
-            self._host_runtime.rebind_session(thread_id, audience.allowed_scope_ids)
+        host_runtime = self._host_runtime
+        if host_runtime is not None:
+            host_runtime.rebind_session(thread_id, audience.allowed_scope_ids)
         # Capture and read tools share the raw host session_id. This identifies
         # a conversation without attesting which message a model request saw.
         return replace(
@@ -616,7 +743,7 @@ class CodexMCPServer:
             ctx, "cancel", protocol_version, dict(ref=ref, expected_revision=expected_revision), request_id
         )
 
-    def recall(
+    def recall(  # noqa: PLR0913 - MCP tool signature exposes RecallRequest parameters directly.
         self,
         ctx: Context,
         protocol_version: Literal["1.1"],
@@ -625,11 +752,12 @@ class CodexMCPServer:
             Field(description="Search query; include specific identifiers, repo/symbol names, or topic terms."),
         ],
         mode: Annotated[
-            Literal["auto", "current", "history", "as_of", "method"],
+            Literal["auto", "current", "history", "as_of", "method", "overview"],
             Field(
                 description="current: what holds now. history: what was believed before, with what replaced it. "
                 "as_of: what held at one instant, which requires as_of. method: how something is done. "
-                "auto: background context."
+                "overview: time-stratified macro timeline across months (summaries, episodes, high-importance claims) "
+                "for broad multi-month or yearly retrospectives. auto: background context."
             ),
         ],
         max_items: Annotated[
@@ -642,8 +770,23 @@ class CodexMCPServer:
         as_of: Annotated[
             StrictStr | None,
             Field(
-                description="Required by mode='as_of', and ignored otherwise. One ISO-8601 instant with an explicit "
+                description="Required by mode='as_of'; when supplied in any other mode, acts as a strict upper "
+                "knowledge/occurrence time fence (must satisfy since <= as_of). One ISO-8601 instant with an explicit "
                 "timezone offset or 'Z' (e.g. '2026-09-17T12:00:00Z')."
+            ),
+        ] = None,
+        since: Annotated[
+            StrictStr | None,
+            Field(
+                description="Optional ISO-8601 start instant with timezone offset or 'Z' (e.g. '2026-06-01T00:00:00Z') "
+                "bounding the start of the time window (especially useful with mode='overview' or 'history')."
+            ),
+        ] = None,
+        until: Annotated[
+            StrictStr | None,
+            Field(
+                description="Optional ISO-8601 end instant with timezone offset or 'Z' (e.g. '2026-12-31T23:59:59Z') "
+                "bounding the end of the time window."
             ),
         ] = None,
         focus_refs: Annotated[
@@ -660,6 +803,8 @@ class CodexMCPServer:
             max_items=max_items,
             budget_tokens=budget_tokens,
             as_of=as_of,
+            since=since,
+            until=until,
             focus_refs=focus_refs,
         )
         # Core's recall_packet validates recall_request via validate_model_request
@@ -929,27 +1074,24 @@ class CodexMCPServer:
 
     def close(self) -> None:
         """Close runtime resources owned by this MCP server instance."""
-        runtimes = list(getattr(self, "_retired_runtimes", ()))
-        if hasattr(self, "_retired_runtimes"):
-            self._retired_runtimes.clear()
+        pending_pairs: list[tuple[TrustedHostRuntime | None, MemoryCore | None]] = []
+        lock = getattr(self, "_binding_lock", None)
+        if lock is not None and hasattr(self, "_retired_pending"):
+            with lock:
+                pending_pairs = list(self._retired_pending.values())
+                self._retired_pending.clear()
+        for rt, core in pending_pairs:
+            self._close_retired(rt, core)
         host_runtime = getattr(self, "_host_runtime", None)
         if getattr(self, "_owns_host_runtime", False) and host_runtime is not None:
             self._host_runtime = None
-            runtimes.append(host_runtime)
-        for runtime in runtimes:
             try:
-                runtime.close()
+                host_runtime.close()
             except Exception:  # noqa: BLE001 - best-effort process shutdown cleanup
                 pass
-        cores = list(getattr(self, "_retired_cores", ()))
-        if hasattr(self, "_retired_cores"):
-            self._retired_cores.clear()
         if getattr(self, "_owns_core", False):
-            core = getattr(self, "core", None)
-            if core is not None:
-                cores.append(core)
-        for core in cores:
-            diagnostics = getattr(core, "recall_diagnostics", None)
+            core = getattr(self, "_core", None)
+            diagnostics = getattr(core, "recall_diagnostics", None) if core is not None else None
             if diagnostics is not None:
                 try:
                     diagnostics.close(timeout=1.0)

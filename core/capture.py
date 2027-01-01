@@ -212,8 +212,12 @@ def _prematch_candidates(
     started: float,
     remaining_seconds: float,
     admission_policy: AdmissionPolicy | None,
-) -> tuple[dict[tuple[str, int], list[tuple[str, int]]], tuple | None]:
-    """Find candidate heads for sources that can contribute evidence before taking the writer lease."""
+) -> tuple[dict[tuple[str, int], list[tuple[str, int]]], tuple | None, bool]:
+    """Find candidate heads for sources that can contribute evidence before taking the writer lease.
+
+    Returns ``(matched, watermark, timed_out)``. A bounded SQLite progress handler keeps a slow
+    candidate scan from consuming the hook budget or stalling inside the subsequent write lease.
+    """
     eligible = [
         event
         for event in prepared.events
@@ -224,40 +228,51 @@ def _prematch_candidates(
         and classify(event, admission_policy).disposition != "source_only"
     ]
     if not eligible:
-        return {}, None
+        return {}, None, False
     left = remaining_seconds - (clock.monotonic() - started)
     if left <= 0.05:
-        return {}, None
+        return {}, None, True
     verified_import = context.import_provenance is not None
     matched: dict[tuple[str, int], list[tuple[str, int]]] = {}
     watermark: tuple | None = None
+    read_budget = min(0.8, left * 0.4, max(0.15, left - 0.35))
+    read_deadline = clock.monotonic() + read_budget
     try:
-        with storage.read(context, remaining_seconds=min(1.5, left * 0.5, max(0.25, left - 0.2))) as tx:
-            watermark = _candidate_watermark(tx._check())
-            for event in eligible:
-                if remaining_seconds - (clock.monotonic() - started) <= 0.05:
-                    return {}, None
-                raw_origin = str(event.get("origin") or "origin_unknown")
-                effective_origin = (
-                    str(event.get("source_original_origin") or "origin_unknown")
-                    if raw_origin == "imported" and verified_import
-                    else ("origin_unknown" if raw_origin == "imported" else raw_origin)
-                )
-                ref = source_reference(context.binding.installation_id, str(event["source_event_key"]))
-                revision = int(event.get("source_revision") or 1)
-                rows = tx.candidates.matching_candidates_for_event(
-                    content=event["content"],
-                    effective_origin=effective_origin,
-                    scope_id=scope_id,
-                    project_id=context.project_id,
-                    branch_id=context.branch_id,
-                    limit=SOURCE_MATCH_LIMIT + 1,
-                    exclude_source=(ref, revision),
-                )
-                matched[(ref, revision)] = [(row["candidate_ref"], row["candidate_revision"]) for row in rows]
-    except (ContractError, sqlite3.Error, TruthDatabaseConnectionError):
-        return {}, None
-    return matched, watermark
+        with storage.read(context, remaining_seconds=read_budget) as tx:
+            conn = tx._check()
+            conn.set_progress_handler(lambda: int(clock.monotonic() >= read_deadline), 5_000)
+            try:
+                watermark = _candidate_watermark(conn)
+                for event in eligible:
+                    if clock.monotonic() >= read_deadline or remaining_seconds - (clock.monotonic() - started) <= 0.05:
+                        return {}, None, True
+                    raw_origin = str(event.get("origin") or "origin_unknown")
+                    effective_origin = (
+                        str(event.get("source_original_origin") or "origin_unknown")
+                        if raw_origin == "imported" and verified_import
+                        else ("origin_unknown" if raw_origin == "imported" else raw_origin)
+                    )
+                    ref = source_reference(context.binding.installation_id, str(event["source_event_key"]))
+                    revision = int(event.get("source_revision") or 1)
+                    rows = tx.candidates.matching_candidates_for_event(
+                        content=event["content"],
+                        effective_origin=effective_origin,
+                        scope_id=scope_id,
+                        project_id=context.project_id,
+                        branch_id=context.branch_id,
+                        limit=SOURCE_MATCH_LIMIT + 1,
+                        exclude_source=(ref, revision),
+                    )
+                    matched[(ref, revision)] = [(row["candidate_ref"], row["candidate_revision"]) for row in rows]
+            finally:
+                conn.set_progress_handler(None, 0)
+    except sqlite3.OperationalError:
+        return {}, None, True
+    except ContractError as exc:
+        return {}, None, exc.code == "DEADLINE_EXCEEDED"
+    except (sqlite3.Error, TruthDatabaseConnectionError):
+        return {}, None, False
+    return matched, watermark, False
 
 
 def record_event(
@@ -285,7 +300,7 @@ def record_event(
         )
     if _prepared is None:
         context = _import_context(value, context, prepared)
-    prematched, prematched_watermark = _prematch_candidates(
+    prematched, prematched_watermark, prematch_timed_out = _prematch_candidates(
         storage,
         clock,
         context,
@@ -354,8 +369,16 @@ def record_event(
                 and not mutations
                 and _candidate_watermark(tx._check()) == prematched_watermark
             )
+            write_left = remaining_seconds - (clock.monotonic() - started)
+            defer_matching = prematch_timed_out or (
+                not reusable and ((prematched_watermark is not None and not mutations) or write_left <= 0.5)
+            )
             candidate_triggers = observe_admitted(
-                tx, clock, candidate_sources, matched_by_version=prematched if reusable else None
+                tx,
+                clock,
+                candidate_sources,
+                matched_by_version=prematched if reusable else None,
+                defer_matching=defer_matching,
             )
             if _inbox_token is not None:
                 _delete_owned_inbox_token(tx, _inbox_token, scope_id, context)

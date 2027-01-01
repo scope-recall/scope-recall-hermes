@@ -15,7 +15,7 @@ from . import lineage, private
 from .adoption_storage import is_adopted_assistant
 from .claim_storage import parse_source_ref
 from .model_content import withhold_secret_items
-from .recall_budget import canonical_render_json, estimate_tokens
+from .recall_budget import canonical_render_json, estimate_tokens, public_gaps
 from .recall_items import packet_item
 from .recall_policy import meaningful_query_terms
 from .recall_restatement import prefer_originals
@@ -101,19 +101,15 @@ def _unblocked_by_private_mode(tx, candidate, obj, *, now) -> bool:
 
 def visible_query_pairs(tx, ranked, context, *, now, for_gatekeeper=False):
     """Filter query evidence independently of the optional overflow list and focus."""
-    if context.mode not in {"auto", "current"}:
+    _ = for_gatekeeper
+    if context.mode not in {"auto", "current", "method", "overview"}:
         return [
             (candidate, obj) for candidate, obj in ranked if _unblocked_by_private_mode(tx, candidate, obj, now=now)
         ]
     visible = []
-    policy = replace(context, now=now)
     for candidate, obj in ranked:
-        if for_gatekeeper:
-            roots = query_evidence_roots(tx, candidate, obj)
-            admitted = visible_evidence(tx, roots, now=now) and visible_query_object(tx, candidate.key)
-        else:
-            admitted = bool(readable_sources(tx, obj, policy))
-        if admitted:
+        roots = query_evidence_roots(tx, candidate, obj)
+        if visible_evidence(tx, roots, now=now) and visible_query_object(tx, candidate.key):
             visible.append((candidate, obj))
     return visible
 
@@ -310,6 +306,17 @@ def _unchanged(tx, reader, context, packet, result, rows, epoch, revision):
     )
 
 
+def _with_overflow_gaps(packet: RecallPacket, gaps: list[str]) -> RecallPacket:
+    """Cap overflow gaps at the packet schema bound and sync status/coverage when new gaps appear."""
+    capped = list(public_gaps(gaps))
+    updated: dict[str, object] = {**packet, "gaps": capped}
+    if capped and updated.get("status") == "ok":
+        updated["status"] = "partial"
+    if capped and updated.get("coverage") == "complete_for_query":
+        updated["coverage"] = "partial"
+    return cast(RecallPacket, updated)
+
+
 def append_overflow(storage, context: SearchContext, result, packet: RecallPacket, reader, clock) -> RecallPacket:
     """Extend a finalized packet using only spare budget and fresh ordinary reader exits.
 
@@ -347,7 +354,7 @@ def append_overflow(storage, context: SearchContext, result, packet: RecallPacke
             gaps = list(packet["gaps"])
             note_superseded_evidence(tx, gaps, seen)
             if gaps != packet["gaps"]:
-                packet = {**packet, "gaps": gaps}
+                packet = cast(RecallPacket, _with_overflow_gaps(packet, gaps))
         # Explicit lookups retain their matching-list breadth threshold.
         if len(rows) < 3 or clock.monotonic() >= context.deadline:
             return packet
@@ -361,8 +368,9 @@ def append_overflow(storage, context: SearchContext, result, packet: RecallPacke
             unchanged = _unchanged(tx, reader, policy, packet, result, chosen, epoch, revision)
             gaps = list(packet["gaps"])
             note_superseded_evidence(tx, gaps, seen)
-            packet = {**packet, "gaps": gaps}
-            extended = {**extended, "gaps": gaps}
+            if gaps != packet["gaps"]:
+                packet = cast(RecallPacket, _with_overflow_gaps(packet, gaps))
+                extended = cast(RecallPacket, _with_overflow_gaps(extended, gaps))
             if not unchanged:
                 return packet
         for candidate, _obj in chosen:

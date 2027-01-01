@@ -588,6 +588,8 @@ def _drain_once(config: RuntimeInstanceConfig, instance: Any, deadline: float) -
     gaps = [*(getattr(instance.auxiliary, "capability_gaps", ()) or ()), *refusals, *holds, *background_gaps]
     if reserved == 0:
         gaps.append("daily_queue_budget")
+    if getattr(receipt, "budget_starved", False):
+        gaps.append("pass_budget_below_request_reserve")
     counts, ingress_gaps = _ingress_report(instance.ingress_receipts)
     gaps.extend(ingress_gaps)
     payload = _receipt_payload(config, receipt, gaps)
@@ -753,6 +755,11 @@ def run_upgrade_worker(
         SQLiteStorage(config.binding, timeout_seconds=30).initialize(
             remaining_seconds=seconds, repair_header=True, receipt=receipt
         )
+    except TimeoutError:
+        payload = _minimal_payload(config, "busy", "worker_wait_timeout")
+        payload.update(job_kind="upgrade")
+        _write(sink, payload)
+        return 75
     except (ContractError, OSError, RuntimeError, sqlite3.Error) as exc:
         payload = _minimal_payload(config, "degraded", _exception_gap(exc))
         payload.update(job_kind="upgrade")

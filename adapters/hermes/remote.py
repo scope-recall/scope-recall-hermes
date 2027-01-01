@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import threading
+import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
@@ -20,6 +21,8 @@ from .remote_wire import META_KEY, READ_TOOLS, facts, scrub_text
 from .tool_surface import tool_schemas
 
 CONFIG_NAME = "remote-client.json"
+_REMOTE_SCHEMA_TTL_SECONDS = 300.0
+_REMOTE_SCHEMA_RETRY_SECONDS = 30.0
 
 
 def config_path(home: Path) -> Path:
@@ -43,6 +46,9 @@ class RemoteHermesProvider(_MemoryProviderBase):  # pyright: ignore[reportGenera
         self._context: ContextVar[RemoteTurn | None] = ContextVar("hermes_remote_turn", default=None)
         self._initialized = False
         self._home: Path | None = None
+        self._remote_schemas: dict[str, dict[str, Any]] | None = None
+        self._remote_schemas_until: float = 0.0
+        self._schema_generation: int = 0
 
     @property
     def name(self) -> str:
@@ -73,6 +79,9 @@ class RemoteHermesProvider(_MemoryProviderBase):  # pyright: ignore[reportGenera
             self._turns.clear()
             self._current = self._pending = None
             self._context.set(None)
+            self._remote_schemas = None
+            self._remote_schemas_until = 0.0
+            self._schema_generation += 1
             self._initialized = True
         update_adapter_binding(self)
 
@@ -250,9 +259,79 @@ class RemoteHermesProvider(_MemoryProviderBase):  # pyright: ignore[reportGenera
         self._event("on_pre_compress", {"messages": messages})
         return ""
 
+    @staticmethod
+    def _schema_enum(prop: dict[str, Any]) -> set[Any] | None:
+        if isinstance(prop.get("enum"), list):
+            return set(prop["enum"])
+        for branch_key in ("anyOf", "oneOf"):
+            branches = prop.get(branch_key)
+            if isinstance(branches, list):
+                values: set[Any] = set()
+                found = False
+                for branch in branches:
+                    if isinstance(branch, dict) and isinstance(branch.get("enum"), list):
+                        values.update(branch["enum"])
+                        found = True
+                if found:
+                    return values
+        return None
+
+    @classmethod
+    def _intersect_schema(cls, local_params: dict[str, Any], remote_input: dict[str, Any]) -> dict[str, Any]:
+        params = copy.deepcopy(local_params)
+        local_props = params.get("properties")
+        remote_props = remote_input.get("properties")
+        if not isinstance(local_props, dict) or not isinstance(remote_props, dict):
+            return params
+        filtered: dict[str, Any] = {}
+        for key, prop in local_props.items():
+            if key not in remote_props:
+                continue
+            item = copy.deepcopy(prop)
+            if isinstance(item, dict) and isinstance(remote_props[key], dict) and isinstance(item.get("enum"), list):
+                allowed = cls._schema_enum(remote_props[key])
+                if allowed is not None:
+                    narrowed = [value for value in item["enum"] if value in allowed]
+                    if narrowed:
+                        if len(narrowed) < len(item["enum"]) and isinstance(remote_props[key].get("description"), str):
+                            item["description"] = remote_props[key]["description"]
+                        item["enum"] = narrowed
+            filtered[key] = item
+        params["properties"] = filtered
+        if isinstance(params.get("required"), list):
+            params["required"] = [key for key in params["required"] if key in filtered]
+        return params
+
     def get_tool_schemas(self) -> list[dict]:
-        """Offer existing read tools only; profile context does not attest mutation authorization."""
-        return [row for row in tool_schemas() if row["name"] in READ_TOOLS]
+        """Offer existing read tools intersected with the remote server's live MCP schema when available."""
+        local_rows = [copy.deepcopy(row) for row in tool_schemas() if row["name"] in READ_TOOLS]
+        now = time.monotonic()
+        with self._lock:
+            initialized = self._initialized
+            remote_map = self._remote_schemas
+            gen = self._schema_generation
+            needs_fetch = initialized and now >= self._remote_schemas_until
+        if needs_fetch:
+            fetched = transport.hermes_tool_schemas(self.config)
+            with self._lock:
+                if self._initialized and self._schema_generation == gen:
+                    if fetched is not None:
+                        self._remote_schemas = fetched
+                        self._remote_schemas_until = time.monotonic() + _REMOTE_SCHEMA_TTL_SECONDS
+                        remote_map = fetched
+                    else:
+                        self._remote_schemas_until = time.monotonic() + _REMOTE_SCHEMA_RETRY_SECONDS
+        if remote_map is None:
+            return local_rows
+        negotiated: list[dict] = []
+        for row in local_rows:
+            remote_input = remote_map.get(row["name"])
+            if remote_input is None:
+                continue
+            if isinstance(row.get("parameters"), dict):
+                row["parameters"] = self._intersect_schema(row["parameters"], remote_input)
+            negotiated.append(row)
+        return negotiated or local_rows
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         """Send no conversation body in MCP metadata; the transport verifies read privacy first."""
@@ -270,6 +349,10 @@ class RemoteHermesProvider(_MemoryProviderBase):  # pyright: ignore[reportGenera
         """Unregister the provider while leaving unacknowledged snapshots in the shared spool."""
         from .hooks import unregister_adapter
 
-        self._initialized = False
+        with self._lock:
+            self._initialized = False
+            self._remote_schemas = None
+            self._remote_schemas_until = 0.0
+            self._schema_generation += 1
         unregister_adapter(self)
         self._context.set(None)

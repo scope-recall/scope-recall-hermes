@@ -35,7 +35,7 @@ from scope_recall.runtime.instance_config import RuntimeInstanceConfig
 
 from ..host_memory import read_host_instruction_entries
 from ..host_profiles import HOSTS, agent_run
-from ..runtime_wiring import strict_hook_budget, trusted_runtime_config
+from ..runtime_wiring import configured_log_policy, strict_hook_budget, trusted_runtime_config
 from . import native_binding, transcript
 from .boundary import (
     filter_capture_reply,
@@ -150,6 +150,7 @@ def _hook_core(
             binding,
             write_timeout_seconds=max(PROMPT_CAPTURE_TIMEOUT_S, 5.0),
             admission_policy=AdmissionPolicy(tool_output_embedding=vector.tool_output_embedding if vector else True),
+            recall_log_policy=configured_log_policy(runtime_config),
         ),
         clock=clock,
     )
@@ -274,12 +275,15 @@ class CodexHookHandler:
         self.config = config
         self.host = config.host if isinstance(config, SharedClientConfig) else "codex"
         self._host_runtime = host_runtime
+        self._owned_core: MemoryCore | None = None
+        self._retired_cores: list[Any] = []
         if host_runtime is not None:
             if core is not None and core is not host_runtime.core:
                 raise CodexConfigError("injected core mismatch")
             self.core = host_runtime.core
         elif core is None:
             self.core = _hook_core(config, clock)
+            self._owned_core = self.core
         else:
             if core.config.binding != config.to_binding():
                 raise CodexConfigError("injected core binding mismatch")
@@ -351,6 +355,7 @@ class CodexHookHandler:
             # (vectors/auxiliary/worker) waits until after a durable Source commit.
             core = _hook_core(config, clock, runtime_config_path=trusted_runtime_config_path)
             handler = cls(config, core=core, clock=clock, hook_started_at=hook_started_at)
+            handler._owned_core = core
             handler._pending_runtime_config_path = trusted_runtime_config_path
             return handler
         if host_runtime is None:
@@ -391,6 +396,7 @@ class CodexHookHandler:
         handler = cls(
             config, core=core, clock=event_clock if event_clock is not None else clock, hook_started_at=hook_started_at
         )
+        handler._owned_core = core
         handler.remote_paths = remote_paths
         handler._project_identity = "unverified" if remote_paths else "local"
         if remote_paths:
@@ -509,7 +515,14 @@ class CodexHookHandler:
             self.note("runtime_attach_failed", gaps=("capability_gap:trusted_runtime_invalid",))
             return
         self._host_runtime = host_runtime
+        old_core = self._owned_core if host_runtime.core is not self._owned_core else None
+        if old_core is not None:
+            self._owned_core = None
         self.core = host_runtime.core
+        if old_core is not None:
+            diagnostics = getattr(old_core, "recall_diagnostics", None)
+            if diagnostics is not None and not diagnostics.close(timeout=0.05):
+                self._retired_cores.append(old_core)
         self._merge_runtime_gaps()
 
     def _attach(self, audience) -> tuple[TrustedHostRuntime | None, int]:
@@ -632,8 +645,8 @@ class CodexHookHandler:
     def close(self) -> None:
         attaching, self._attaching = self._attaching, None
         if attaching is not None:
-            # An attach the hook stopped waiting for: the runtime it makes is closed once it is made.
-            attaching.abandon(lambda made: made[0].close() if made[0] is not None else None)
+            # An attach the hook stopped waiting for: detach any bounded upgrade worker on close.
+            attaching.abandon(lambda made: made[0].close(detach_worker=True) if made[0] is not None else None)
         if self._host_runtime is not None:
             # A short hook must return without synchronously killing the
             # already-owned bounded watchdog.  The watchdog owns cleanup and
@@ -644,6 +657,12 @@ class CodexHookHandler:
                 runtime.close(detach_worker=True)
             else:
                 starting.abandon(lambda _result: runtime.close(detach_worker=True))
+        owned_core, self._owned_core = self._owned_core, None
+        retired, self._retired_cores = self._retired_cores, []
+        for core in (*retired, *([owned_core] if owned_core is not None else [])):
+            diagnostics = getattr(core, "recall_diagnostics", None)
+            if diagnostics is not None:
+                diagnostics.close()
 
     # -- payload dispatch ------------------------------------------------
 
@@ -667,6 +686,10 @@ class CodexHookHandler:
         budget = (
             self._hook_budget() if event == "UserPromptSubmit" or self.record_reader.reads(event) else _TOTAL_BUDGET_S
         )
+        if event == "PreModelRequest":
+            host_timeout = dict(HOSTS[self.host].local_hook_timeouts).get("PreModelRequest")
+            if host_timeout is not None and host_timeout > _TOTAL_BUDGET_S:
+                budget = min(self._hook_budget(), max(_TOTAL_BUDGET_S, host_timeout - 0.5))
         if event == "SessionEnd":
             # Respect short host SessionEnd ceilings (e.g. 3 s on MiniMax Code / Codex) so record reads finish and
             # save cursors before the host kills the hook process.
@@ -736,7 +759,8 @@ class CodexHookHandler:
                     )
                 except (ContractError, sqlite3.Error, OSError, ValueError, TruthWriterBusyError):
                     pass
-            result = self._session_started(session_id, audience, deadline, payload)
+            with using_request_deadline(RequestDeadline.from_absolute(deadline, clock=self.clock.monotonic)):
+                result = self._session_started(session_id, audience, deadline, payload)
         else:
             with using_request_deadline(RequestDeadline.from_absolute(deadline, clock=self.clock.monotonic)):
                 result = self.events.prompt(session_id, audience, payload, deadline)
@@ -987,8 +1011,8 @@ class CodexHookHandler:
         except (ContractError, sqlite3.Error, OSError, ValueError):
             self.note("brief_unavailable")
             return ""
-        if brief.get("delivery_reason") == "entry_state:paused":
-            self.note("entry_state:paused")
+        if brief.get("delivery_reason") in {"entry_state:paused", "deadline_exceeded"}:
+            self.note(str(brief["delivery_reason"]))
         self.diagnostics.brief_tokens = brief["tokens"]
         self.diagnostics.brief_elapsed_ms = brief.get("elapsed_ms", 0)
         self.diagnostics.brief_items = tuple((item["ref"], item["revision"]) for item in brief["items"])

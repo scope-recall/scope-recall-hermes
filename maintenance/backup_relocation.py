@@ -70,6 +70,7 @@ def relocate_installation(layout: RestoreLayout) -> None:
         for entry in payload["entries"]:
             # Restored grants stay dormant until the owner explicitly attaches a home.
             entry["home"] = str(layout.data / "entries" / entry["entry_id"] / "home")
+            entry.pop("sessions_root", None)
             if not entry.get("detached_at"):
                 entry["recovery_pending"] = True
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

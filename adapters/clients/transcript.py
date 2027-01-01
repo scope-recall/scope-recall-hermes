@@ -39,7 +39,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -58,8 +59,10 @@ from .transcript_parsers import antigravity_record_path as antigravity_record_pa
 from .transcript_parsers import antigravity_said as antigravity_said
 from .transcript_parsers import codex_agent_session as codex_agent_session
 from .transcript_parsers import codex_openers as codex_openers
+from .transcript_parsers import codex_oversize_user_turn_id as codex_oversize_user_turn_id
 from .transcript_parsers import codex_record_path as codex_record_path
 from .transcript_parsers import codex_said as codex_said
+from .transcript_parsers import codex_turn_user_boundary as codex_turn_user_boundary
 from .transcript_parsers import codex_user_occurrence as codex_user_occurrence
 from .transcript_parsers import dsh_lines as dsh_lines
 from .transcript_parsers import is_minimax_serialized_non_text_part as is_minimax_serialized_non_text_part
@@ -350,20 +353,88 @@ def agent_session(host: str, payload: dict) -> bool:
     return bool(profile and profile.record_format == "codex" and codex_agent_session(payload.get("transcript_path")))
 
 
-class RecordPage(list[tuple[int, Said | None]]):
-    """A bounded page and the directory attested at each context-change offset.
+#: Maximum number of per-turn opener mappings kept in a disposable cursor checkpoint.
+_MAX_CURSOR_OPENERS = 2048
+_OVERSIZE_HEAD_BYTES = 512
+_OVERSIZE_TAIL_BYTES = 16384
 
-    Directory checkpoints describe source provenance, never grants. Keeping context-only lines lets a later page
-    continue an interrupted turn without treating the host home or the next turn's directory as the original one.
+
+def _bounded_openers(raw: Mapping[str, str | None] | None) -> dict[str, str | None]:
+    """Validate and cap turn-id -> opener-entry-id mappings carried across bounded pages."""
+    if not isinstance(raw, Mapping):
+        return {}
+    kept: dict[str, str | None] = {}
+    for turn, opener in raw.items():
+        if type(turn) is not str or not turn.strip() or len(turn) > 240:
+            continue
+        if opener is not None and (type(opener) is not str or not opener.strip() or len(opener) > 100):
+            continue
+        kept[turn.strip()] = opener.strip() if opener is not None else None
+    if len(kept) > _MAX_CURSOR_OPENERS:
+        kept = dict(list(kept.items())[-_MAX_CURSOR_OPENERS:])
+    return kept
+
+
+def _record_opener(state: dict[str, str | None], turn: str, opener: str | None) -> bool:
+    """Record the first boundary of ``turn`` with bounded FIFO eviction; return True if added."""
+    if turn in state:
+        return False
+    state[turn] = opener
+    if len(state) > _MAX_CURSOR_OPENERS:
+        state.pop(next(iter(state)), None)
+    return True
+
+
+class RecordPage(list[tuple[int, Said | None]]):
+    """A bounded page and the directory / turn-opener checkpoints attested at each offset.
+
+    Directory and turn-opener checkpoints describe capture provenance and idempotency, never
+    grants or mutation authority. Keeping context-only lines lets a later page continue an
+    interrupted turn without losing the original workspace or turn opener across >16 MiB files.
     """
 
-    def __init__(self, offset: int, directory: str | None) -> None:
+    def __init__(
+        self,
+        offset: int,
+        directory: str | None,
+        *,
+        openers: Mapping[str, str | None] | None = None,
+        tracks_openers: bool = False,
+    ) -> None:
         super().__init__()
         self.directories: list[tuple[int, str | None]] = [(offset, directory)]
+        self.tracks_openers = tracks_openers
+        initial = _bounded_openers(openers)
+        self._initial_openers: dict[str, str | None] = dict(initial)
+        self._openers: dict[str, str | None] = dict(initial)
+        self._opener_updates: list[tuple[int, str, str | None]] = []
 
     def directory_at(self, offset: int) -> str | None:
         """Return the last attested directory at or before the acknowledged byte offset."""
         return next((value for end, value in reversed(self.directories) if end <= offset), None)
+
+    def openers_at(self, offset: int) -> dict[str, str | None]:
+        """Return the bounded Codex turn-opener map at or before the acknowledged byte offset."""
+        state = dict(self._initial_openers)
+        for end, turn, opener in self._opener_updates:
+            if end <= offset:
+                _record_opener(state, turn, opener)
+        return state
+
+    def observe_codex_opener(self, end: int, row: object) -> str | None:
+        """Record the first user boundary seen for each Codex turn and return its turn_id."""
+        boundary = codex_turn_user_boundary(row)
+        if boundary is None:
+            return None
+        turn, opener = boundary
+        if _record_opener(self._openers, turn, opener):
+            self._opener_updates.append((end, turn, opener))
+        return turn
+
+    def observe_codex_incomplete_opener(self, end: int, turn: str) -> None:
+        """Record an incomplete placeholder for an oversize user line so steers cannot claim ``turn``."""
+        if _record_opener(self._openers, turn, None):
+            self._opener_updates.append((end, turn, None))
 
     def observe_directory(self, end: int, row: object, profile: HostProfile | None, *, visible: bool) -> None:
         """Interpret only the host-declared context records or visible message fields."""
@@ -388,25 +459,52 @@ class RecordPage(list[tuple[int, Said | None]]):
 
 
 _MAX_JSONL_LINE_BYTES = 4 * 1024 * 1024
+_MAX_OVERSIZE_HEAD_LINE_DRAIN = 128 * 1024 * 1024
 
 
-def _read_bounded_line(handle, max_bytes: int = _MAX_JSONL_LINE_BYTES) -> tuple[bytes | None, int, bool]:
-    """Read one newline-terminated line bounded in memory; oversize lines drain to EOL and return None."""
-    line = handle.readline(max_bytes + 1)
+def _read_bounded_line(
+    handle, max_bytes: int | None = None, *, max_drain: int = READ_BYTES, deadline: float | None = None
+) -> tuple[bytes | None, int, bool, tuple[bytes, bytes] | None]:
+    """Read one newline-terminated line bounded in memory; oversize lines drain within ``max_drain``."""
+    limit_bytes = _MAX_JSONL_LINE_BYTES if max_bytes is None else max_bytes
+    line = handle.readline(limit_bytes + 1)
     if not line:
-        return None, 0, False
-    if len(line) <= max_bytes:
-        return (line, len(line), True) if line.endswith(b"\n") else (None, 0, False)
+        return None, 0, False, None
+    if len(line) <= limit_bytes:
+        return (line, len(line), True, None) if line.endswith(b"\n") else (None, 0, False, None)
+    head = line[:_OVERSIZE_HEAD_BYTES]
+    tail = line[-_OVERSIZE_TAIL_BYTES:]
     if line.endswith(b"\n"):
-        return None, len(line), True
+        return None, len(line), True, (head, tail)
     consumed = len(line)
-    while True:
-        chunk = handle.readline(65536)
+    while consumed < max_drain:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, 0, False, None
+        chunk = handle.readline(min(65536, max_drain - consumed))
         if not chunk:
-            return None, 0, False
+            return None, 0, False, None
         consumed += len(chunk)
+        tail = (tail + chunk)[-_OVERSIZE_TAIL_BYTES:]
         if chunk.endswith(b"\n"):
-            return None, consumed, True
+            return None, consumed, True, (head, tail)
+    return None, 0, False, None
+
+
+def _check_session_mismatch(rows: Callable[[object], Said | None], row: object, session_id: str | None) -> None:
+    """Reject a transcript row belonging to another session for WorkBuddy or MiniMax Code."""
+    if session_id is None or not isinstance(row, dict):
+        return
+    if rows is workbuddy_said and row.get("type") == "message" and row.get("sessionId") != session_id:
+        raise ValueError("record_session_mismatch")
+    if (
+        rows is minimax_code_said
+        and not row.get("isSidechain")
+        and not row.get("isMeta")
+        and not row.get("isCompactSummary")
+        and row.get("type") in {"user", "assistant"}
+        and row.get("sessionId") != session_id
+    ):
+        raise ValueError("record_session_mismatch")
 
 
 def read(
@@ -417,58 +515,57 @@ def read(
     rows: Callable[[object], Said | None] = said,
     directory: str | None = None,
     session_id: str | None = None,
+    openers: Mapping[str, str | None] | None = None,
+    max_seconds: float | None = None,
 ) -> RecordPage:
-    """Read complete lines under a byte budget, carrying host-attested directory changes through the page.
+    """Read complete lines under a byte budget, carrying host-attested directory and Codex opener checkpoints.
 
     A final line without its newline is still being written. Its offset and context wait for the next read.
     """
-    lines = RecordPage(offset, directory)
+    is_codex = rows is codex_said
+    lines = RecordPage(offset, directory, openers=openers if is_codex else None, tracks_openers=is_codex)
     profile = _RECORD_PROFILES.get(rows)
+    read_until = None if max_seconds is None else time.monotonic() + max_seconds
     with path.open("rb") as handle:
         handle.seek(offset)
         position = offset
         while position - offset < limit:
-            line, consumed, complete = _read_bounded_line(handle)
+            if read_until is not None and position > offset and time.monotonic() >= read_until:
+                break
+            remaining = max(1, limit - (position - offset))
+            drain_cap = max(remaining, _MAX_OVERSIZE_HEAD_LINE_DRAIN) if position == offset else remaining
+            line, consumed, complete, oversize = _read_bounded_line(handle, max_drain=drain_cap, deadline=read_until)
             if not complete:
                 break
             position += consumed
             if line is None:
                 row = None
+                if is_codex and oversize is not None:
+                    oversize_turn = codex_oversize_user_turn_id(oversize[0], oversize[1])
+                    if oversize_turn is not None:
+                        lines.observe_codex_incomplete_opener(position, oversize_turn)
             else:
                 try:
                     row = json.loads(line.lstrip(b"\xef\xbb\xbf"))
                 except (ValueError, RecursionError):
                     row = None
-            if (
-                rows is workbuddy_said
-                and session_id is not None
-                and isinstance(row, dict)
-                and row.get("type") == "message"
-                and row.get("sessionId") != session_id
-            ):
-                raise ValueError("record_session_mismatch")
-            if (
-                rows is minimax_code_said
-                and session_id is not None
-                and isinstance(row, dict)
-                and not row.get("isSidechain")
-                and not row.get("isMeta")
-                and not row.get("isCompactSummary")
-                and row.get("type") in {"user", "assistant"}
-                and row.get("sessionId") != session_id
-            ):
-                raise ValueError("record_session_mismatch")
+            _check_session_mismatch(rows, row, session_id)
             # Antigravity rewrites running steps in place. Acknowledge these
             # bytes only after the native client has finished the visible step.
             if rows is antigravity_said and isinstance(row, dict) and row.get("status") == "RUNNING":
                 if _antigravity_role(row) is not None:
                     break
+            codex_turn = lines.observe_codex_opener(position, row) if is_codex else None
             entry = rows(row)
             lines.observe_directory(position, row, profile, visible=entry is not None)
             if entry is not None:
                 entry = replace(entry, cwd=lines.directory_at(position))
-                if rows is codex_said and entry.entry_id.startswith("rollout:"):
-                    entry = replace(entry, entry_id=f"rollout:{position}")
+                if is_codex:
+                    if entry.entry_id.startswith("rollout:"):
+                        entry = replace(entry, entry_id=f"rollout:{position}")
+                    elif entry.role == "user" and entry.native_occurrence and codex_turn is not None:
+                        prompt_id = codex_turn if lines._openers.get(codex_turn) == entry.entry_id else None
+                        entry = replace(entry, prompt_id=prompt_id)
             lines.append((position, entry))
     return lines
 
@@ -486,35 +583,61 @@ class Cursor:
         self.path = home / "scope-recall" / "transcripts" / f"{name}.json"
         self.record = record
 
-    def load(self) -> int:
-        """The saved offset, or 0 when there is none or the record is no longer the one it was taken on."""
+    def snapshot(self, *, require_openers_tracked: bool = False) -> tuple[int, str | None, dict[str, str | None]]:
+        """Read offset, directory and openers in one atomic probe verified against the record head."""
         try:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
-            if self.record.name in _AGY_RECORD_FILES and (
-                not isinstance(saved, dict) or saved.get("agy_record") != self.record.name
-            ):
-                return 0  # Full and abridged logs can have identical prefixes but different offsets.
+            if not isinstance(saved, dict):
+                return 0, None, {}
+            if self.record.name in _AGY_RECORD_FILES and saved.get("agy_record") != self.record.name:
+                return 0, None, {}  # Full and abridged logs can have identical prefixes but different offsets.
             offset, head = saved["offset"], saved["head"]
             if type(offset) is not int or not 0 <= offset <= self.record.stat().st_size:
-                return 0
-            return offset if head == _head(self.record, min(offset, _HEAD_BYTES)) else 0
+                return 0, None, {}
+            if head != _head(self.record, min(offset, _HEAD_BYTES)):
+                return 0, None, {}
+            # Pre-upgrade Codex cursors without opener tracking restart cleanly from byte 0 so steers
+            # after upgrade cannot be misclassified as turn openers; SQLite deduplicates earlier rows.
+            if require_openers_tracked and offset > 0 and saved.get("openers_tracked") is not True:
+                return 0, None, {}
+            directory = saved.get("directory")
+            directory = directory if offset > 0 and type(directory) is str and Path(directory).is_absolute() else None
+            openers = _bounded_openers(saved.get("openers")) if offset > 0 else {}
+            return offset, directory, openers
         except (OSError, ValueError, KeyError, TypeError):
-            return 0
+            return 0, None, {}
+
+    def load(self) -> int:
+        """The saved offset, or 0 when there is none or the record is no longer the one it was taken on."""
+        return self.snapshot()[0]
 
     def directory(self) -> str | None:
         """Return cached provenance only while the saved byte offset still belongs to this record."""
-        if self.load() <= 0:
-            return None
-        try:
-            value = json.loads(self.path.read_text(encoding="utf-8")).get("directory")
-            return value if type(value) is str and Path(value).is_absolute() else None
-        except (OSError, ValueError, AttributeError):
-            return None
+        return self.snapshot()[1]
 
-    def save(self, offset: int, *, directory: str | None = None) -> None:
+    def openers(self) -> dict[str, str | None]:
+        """Return cached Codex turn-opener identities while the saved byte offset belongs to this record."""
+        return self.snapshot(require_openers_tracked=True)[2]
+
+    def save(
+        self,
+        offset: int,
+        *,
+        directory: str | None = None,
+        openers: Mapping[str, str | None] | None = None,
+    ) -> None:
         """Keep ``offset`` for the next read; a cursor that cannot be written only costs a longer next read."""
         try:
-            state = {"offset": offset, "head": _head(self.record, min(offset, _HEAD_BYTES)), "directory": directory}
+            state: dict[str, object] = {
+                "offset": offset,
+                "head": _head(self.record, min(offset, _HEAD_BYTES)),
+                "directory": directory,
+            }
+            if openers is not None:
+                state["openers_tracked"] = True
+                kept_openers = _bounded_openers(openers)
+                if kept_openers:
+                    state["openers"] = kept_openers
             if self.record.name in _AGY_RECORD_FILES:
                 state["agy_record"] = self.record.name
             atomic_write(self.path, json.dumps(state).encode("utf-8"))

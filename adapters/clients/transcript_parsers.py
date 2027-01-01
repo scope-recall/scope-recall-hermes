@@ -233,12 +233,119 @@ def codex_said(row: object) -> Said | None:
     entry = payload.get("id") or row.get("id")
     if type(entry) is not str or not entry.strip() or len(entry) > 100:
         entry = "rollout:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
-    native = codex_user_occurrence(row) if role == "user" else None
-    return (
-        Said(entry, role, text, stamp, native_occurrence=True)
-        if native is not None
-        else Said(entry, role, without_lone_surrogates(text), stamp)
+    else:
+        entry = entry.strip()
+        try:
+            entry.encode("utf-8")
+        except UnicodeEncodeError:
+            entry = "rollout:" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+    boundary = codex_turn_user_boundary(row) if role == "user" else None
+    occ = codex_user_occurrence(row) if role == "user" else None
+    native = role == "user" and (
+        (occ is not None and not entry.startswith("rollout:")) or (boundary is not None and boundary[1] is not None)
     )
+    clean_text = without_lone_surrogates(text)
+    if native:
+        return Said(entry, role, clean_text, stamp, native_occurrence=True)
+    return Said(entry, role, clean_text, stamp)
+
+
+_OVERSIZE_TYPE_RESPONSE = re.compile(rb'"type"\s*:\s*"response_item"')
+_OVERSIZE_TYPE_MESSAGE = re.compile(rb'"type"\s*:\s*"message"')
+_OVERSIZE_ROLE_USER = re.compile(rb'"role"\s*:\s*"user"')
+_OVERSIZE_TURN_ID = re.compile(rb'"turn_id"\s*:\s*"([^"\\]{1,240})"')
+
+
+def codex_oversize_user_turn_id(head: bytes, tail: bytes) -> str | None:
+    """Best-effort turn_id extraction for an oversize (>4 MiB) Codex user response_item line.
+
+    Used strictly to record an incomplete opener placeholder ``(turn_id, None)`` so a later
+    normal-sized steer in the same turn cannot steal ``user:<turn_id>``. Never grants authority.
+    """
+    if (
+        _OVERSIZE_TYPE_RESPONSE.search(head) is None
+        or _OVERSIZE_TYPE_MESSAGE.search(head) is None
+        or _OVERSIZE_ROLE_USER.search(head) is None
+    ):
+        return None
+    if b'"user.' not in tail:
+        return None
+    match = _OVERSIZE_TURN_ID.search(tail) or _OVERSIZE_TURN_ID.search(head)
+    if match is None:
+        return None
+    try:
+        turn = match.group(1).decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    return turn if turn and len(turn) <= 240 else None
+
+
+def _codex_capture_entry_id(row: dict, payload: dict, turn: str, text: str, has_user_prov: bool) -> str | None:
+    """Return a validated wire message id eligible for capture opener matching, or None if incomplete."""
+    meta = row.get("metadata")
+    if meta is not None and not isinstance(meta, dict):
+        return None
+    if isinstance(meta, dict) and meta.get("client_authored") is True:
+        return None
+    entry = payload.get("id")
+    if (
+        payload.get("type") != "message"
+        or not has_user_prov
+        or not text.strip()
+        or type(entry) is not str
+        or not entry.strip()
+        or len(entry) > 100
+        or _stamp(row.get("timestamp")) is None
+    ):
+        return None
+    entry = entry.strip()
+    try:
+        entry.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if isinstance(meta, dict) and "retained_source" in meta:
+        retained = meta.get("retained_source")
+        if not isinstance(retained, dict):
+            return None
+        identity = retained.get("id")
+        if identity is not None and identity != dict(message_id=entry, turn_id=turn, role="user"):
+            return None
+    return entry
+
+
+def codex_turn_user_boundary(row: object) -> tuple[str, str | None] | None:
+    """Identify a turn-tagged Codex user row for capture deduplication only.
+
+    Returns ``(turn_id, entry_id)`` when the row carries a valid wire message id
+    and user provenance, ``(turn_id, None)`` for an incomplete first user
+    boundary in that turn (so a later steer cannot claim the opening hook's
+    identity), or ``None`` for harness envelopes, host prompts, suggestions
+    prompts and non-user rows. This never grants mutation authority.
+    """
+    from ..host_profiles import host_prompt, is_codex_suggestions_prompt
+
+    if not isinstance(row, dict) or row.get("type") != "response_item":
+        return None
+    payload = row.get("payload")
+    if not isinstance(payload, dict) or payload.get("role") != "user":
+        return None
+    passthrough = payload.get("internal_chat_message_metadata_passthrough")
+    turn = passthrough.get("turn_id") if isinstance(passthrough, dict) else None
+    if type(turn) is not str or not turn.strip() or len(turn) > 240:
+        return None
+    turn = turn.strip()
+    try:
+        turn.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if _is_codex_harness_envelope(payload):
+        return None
+    has_user_prov = _has_codex_user_provenance(payload)
+    blocks = payload.get("content")
+    text = _codex_message_text(blocks, "user", payload) if isinstance(blocks, list) else ""
+    if text.strip() and (is_codex_suggestions_prompt(text) or (not has_user_prov and host_prompt("codex", text))):
+        return None
+    return turn, _codex_capture_entry_id(row, payload, turn, text, has_user_prov)
 
 
 def codex_user_occurrence(row) -> tuple[str, str, str, int, int, str] | None:
@@ -247,9 +354,8 @@ def codex_user_occurrence(row) -> tuple[str, str, str, int, int, str] | None:
     The wire message id and retained revision identify an occurrence even when
     its text repeats. Native transcript layouts are not a stable host API.
     """
-    if not isinstance(row, dict) or row.get("type") != "response_item":
-        return None
-    payload, meta = row.get("payload"), row.get("metadata")
+    payload = row.get("payload") if isinstance(row, dict) and row.get("type") == "response_item" else None
+    meta = row.get("metadata") if isinstance(row, dict) else None
     if not isinstance(payload, dict) or not isinstance(meta, dict):
         return None
     retained = meta.get("retained_source")
@@ -264,7 +370,17 @@ def codex_user_occurrence(row) -> tuple[str, str, str, int, int, str] | None:
     if not isinstance(identity, dict) or not isinstance(passthrough, dict):
         return None
     message, revision, turn = payload.get("id"), retained.get("revision"), passthrough.get("turn_id")
-    if any(type(value) is not str or not value or len(value) > 240 for value in (message, revision, turn)):
+    if (
+        any(type(value) is not str or not value or value.strip() != value for value in (message, revision, turn))
+        or len(cast(str, message)) > 100
+        or len(cast(str, revision)) > 240
+        or len(cast(str, turn)) > 240
+    ):
+        return None
+    try:
+        cast(str, message).encode("utf-8")
+        cast(str, turn).encode("utf-8")
+    except UnicodeEncodeError:
         return None
     sequence, order = meta.get("history_sequence"), meta.get("user_input_order")
     blocks, kinds, provenance = (
@@ -286,7 +402,10 @@ def codex_user_occurrence(row) -> tuple[str, str, str, int, int, str] | None:
         or not isinstance(provenance, list)
         or len(provenance) != len(blocks)
         or any(not isinstance(item, dict) or item.get("provenance") != {"type": "user"} for item in provenance)
-        or meta.get("mcp_attribution") != {"status": "none"}
+        # Codex 0.178+ omits metadata.mcp_attribution while attesting user authorship via
+        # retained_source.complete, client_authored=False, content_item_kinds and provenance.
+        # When present on older/custom builds, require explicit {"status": "none"}.
+        or ("mcp_attribution" in meta and meta.get("mcp_attribution") != {"status": "none"})
         or any(
             not isinstance(block, dict) or block.get("type") != "input_text" or type(block.get("text")) is not str
             for block in blocks
@@ -307,29 +426,14 @@ def codex_openers(rows):
     Harness-injected instruction/context items precede the opening user prompt
     and are ignored so they do not shadow the real turn opener.
     """
-    from ..host_profiles import host_prompt
-
-    first = {}
+    first: dict[str, str | None] = {}
     for row in rows:
-        if not isinstance(row, dict) or row.get("type") != "response_item":
+        boundary = codex_turn_user_boundary(row)
+        if boundary is None:
             continue
-        payload = row.get("payload", {})
-        if not isinstance(payload, dict):
-            continue
-        passthrough = payload.get("internal_chat_message_metadata_passthrough", {})
-        turn = passthrough.get("turn_id") if isinstance(passthrough, dict) else None
-        if payload.get("role") != "user" or type(turn) is not str or not turn or turn in first:
-            continue
-        if _is_codex_harness_envelope(payload):
-            continue
-        occurrence = codex_user_occurrence(row)
-        if occurrence is None and not _has_codex_user_provenance(payload):
-            blocks = payload.get("content")
-            if isinstance(blocks, list):
-                raw = _codex_message_text(blocks, "user", payload)
-                if raw.strip() and host_prompt("codex", raw):
-                    continue
-        first[turn] = occurrence[0] if occurrence is not None else None
+        turn, opener = boundary
+        if turn not in first:
+            first[turn] = opener
     return {message: turn for turn, message in first.items() if message is not None}
 
 
@@ -595,6 +699,7 @@ def said_to_wire(entry: Said) -> dict[str, object]:
         "occurred_at": entry.occurred_at,
         "prompt_id": entry.prompt_id,
         **({"cwd": entry.cwd} if entry.cwd is not None else {}),
+        **({"native_occurrence": True} if entry.native_occurrence else {}),
     }
 
 
@@ -631,7 +736,17 @@ def said_from_wire(value: object) -> Said | None:
     removed = value.get("private_spans_removed", 0)
     if type(removed) is not int or not 0 <= removed <= 1000000:
         return None
-    return Said(entry_id.strip(), role, text, occurred_at, prompt_id.strip() if prompt_id else None, directory, removed)
+    native_occurrence = value.get("native_occurrence", False) is True and role == "user"
+    return Said(
+        entry_id.strip(),
+        role,
+        text,
+        occurred_at,
+        prompt_id.strip() if prompt_id else None,
+        directory,
+        removed,
+        native_occurrence=native_occurrence,
+    )
 
 
 _ANTIGRAVITY_ROLES = {("USER_INPUT", "USER_EXPLICIT"): "user", ("PLANNER_RESPONSE", "MODEL"): "assistant"}

@@ -154,16 +154,28 @@ def supported_claims(conn, pairs) -> dict[tuple[str, int], tuple[tuple[str, int]
     return {pair: tuple(sorted(claims)) for pair, claims in supported.items()}
 
 
-def _withdrawn_support(versions, revision, instant):
+def _withdrawn_support(versions, revision, instant, *, known_at: str | None = None):
     """Prove replacement by an effective direct report, never by head recency alone."""
     from .claims import DENIED_REASON, canonical_time, same_assertion, select_effective
 
+    if known_at is not None:
+        canon_known = canonical_time(known_at)
+        if canon_known is not None:
+            versions = [
+                version
+                for version in versions
+                if (rec := canonical_time(version.recorded_from)) is None or rec <= canon_known
+            ]
     by_revision = {version.revision: version for version in versions}
     stated = by_revision.get(revision)
     if stated is None:
         return False
-    head = by_revision[stated.current_revision]
-    effective = select_effective(versions, instant)
+    head = (
+        max(versions, key=lambda version: version.revision)
+        if known_at is not None
+        else by_revision[stated.current_revision]
+    )
+    effective = select_effective(tuple(versions), instant, known_at=known_at)
     # Dedupe and failed extraction can retract a derived row without the
     # person withdrawing its source. Only recorded owner withdrawals retire it.
     withdrawal_reasons = {"local_user_management", "explicit_retraction", DENIED_REASON}
@@ -201,7 +213,13 @@ def _withdrawn_support(versions, revision, instant):
 
 
 def source_evidence_status(
-    tx, ref: str, revision: int, instant: str, *, include_history: bool = False
+    tx,
+    ref: str,
+    revision: int,
+    instant: str,
+    *,
+    include_history: bool = False,
+    known_at: str | None = None,
 ) -> tuple[tuple, bool]:
     """Return obsolete supported versions and whether this source is only their evidence.
 
@@ -225,8 +243,8 @@ def source_evidence_status(
         found = []
         for pair in supported:
             withdrawn = tx.remembered(
-                ("withdrawn_support", *pair, instant),
-                lambda pair=pair: _withdrawn_support(tx.claims.versions(pair[0]), pair[1], instant),
+                ("withdrawn_support", *pair, instant, known_at),
+                lambda pair=pair: _withdrawn_support(tx.claims.versions(pair[0]), pair[1], instant, known_at=known_at),
             )
             if withdrawn:
                 found.append(pair)
@@ -254,7 +272,7 @@ def source_evidence_status(
                         only = False
         return obsolete, only
 
-    return tx.remembered(("source_evidence_status", ref, revision, instant, include_history), load)
+    return tx.remembered(("source_evidence_status", ref, revision, instant, include_history, known_at), load)
 
 
 def source_content_uses(conn, pairs) -> dict[tuple[str, int], tuple]:

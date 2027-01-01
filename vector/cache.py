@@ -93,6 +93,10 @@ def coarse_dimensions(conn: sqlite3.Connection, dimensions: int) -> int:
             allowed = approved & set(declared.get("prefix_dimensions", ()))
             common = allowed if common is None else common & allowed
         return min((n for n in common or () if 0 < n < dimensions), default=dimensions)
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT or "interrupted" in str(exc).lower():
+            raise
+        return dimensions
     except (sqlite3.Error, ValueError, TypeError, AttributeError):
         return dimensions
 
@@ -130,6 +134,10 @@ class MappedScope:
         self.scope, self.key, self.count = scope, key, count
         self.watermark = state.watermark
         self.arrays: dict[str, np.memmap] = {}
+        self.raw: Any = None
+        self.norms: Any = None
+        self.seqs: Any = None
+        self.coarse: Any = None
         try:
             for suffix, dtype, width in state.layout():
                 path = root / f"{key}.{suffix}"
@@ -150,11 +158,19 @@ class MappedScope:
 
     def close(self) -> None:
         """Release only this scope's owned read mappings."""
-        for array in self.arrays.values():
+        arrays = list(self.arrays.values())
+        self.arrays.clear()
+        self.raw = None
+        self.norms = None
+        self.seqs = None
+        self.coarse = None
+        for array in arrays:
             mapping = getattr(array, "_mmap", None)
             if mapping is not None:
-                mapping.close()
-        self.arrays.clear()
+                try:
+                    mapping.close()
+                except (OSError, BufferError, ValueError):
+                    pass
 
 
 def _regular_file(descriptor: int, path: Path, *, mutable: bool) -> None:
@@ -262,10 +278,29 @@ class MappedIndex:
 
     def close(self) -> None:
         """Release cached mappings before the owning store closes or changes generation."""
-        for scope in self.scopes.values():
-            scope.close()
+        scopes = list(self.scopes.values())
         self.scopes.clear()
         self.generation = ""
+        for scope in scopes:
+            try:
+                scope.close()
+            except (OSError, BufferError, ValueError):
+                pass
+
+    def release_if_stale(self, conn: sqlite3.Connection) -> bool:
+        """Release open read mappings if the store rotated past this reader's generation.
+
+        On Windows, an idle long-lived process holding ``mmap`` handles to a retired
+        generation prevents ``_collect`` from reclaiming gigabytes of obsolete cache files.
+        """
+        if not self.scopes:
+            return False
+        row = conn.execute("SELECT value FROM vector_meta WHERE key='cache_generation'").fetchone()
+        current = str(row[0]) if row is not None else ""
+        if current != self.generation or not current or self.error(self.generation):
+            self.close()
+            return True
+        return False
 
     def error(self, generation: str) -> str | None:
         """Read a bounded, data-free quarantine marker without following a link."""
@@ -359,6 +394,11 @@ class MappedIndex:
             return state, [self.scopes[scope] for scope in scopes if scope in present]
         except TimeoutError:
             raise
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT or "interrupted" in str(exc).lower():
+                raise
+            self.close()
+            return None
         except (OSError, MemoryError, ValueError, KeyError, sqlite3.Error):
             self.close()
             return None
@@ -506,7 +546,12 @@ class MappedIndex:
     ) -> bool:
         """Recheck the published generation under the writer lock; bound retries and file work."""
         generation = str(conn.execute("SELECT value FROM vector_meta WHERE key='cache_generation'").fetchone()[0])
-        pending, attempted = False, 0
+        pending, unlinked, scanned = False, 0, 0
+        max_scan = None if max_files is None else max_files * 16
+        gen_lock_limit = None if max_files is None else min(64, max(8, max_files * 2))
+        locked_streak: dict[str, int] = {}
+        skipped_generations: set[str] = set()
+        skipped = 0
         for path in _io_path(self.root).iterdir():
             if (
                 not _OWNED_FILE.fullmatch(path.name)
@@ -514,11 +559,24 @@ class MappedIndex:
                 or path.name == generation + ".invalid"
             ):
                 continue
+            file_generation = path.name.split("-", 1)[0].removesuffix(".invalid")
+            if file_generation in skipped_generations:
+                pending = True
+                skipped += 1
+                if skipped % 256 == 0:
+                    left = remaining_seconds()
+                    if left is not None and left <= 0.5:
+                        break
+                continue
             left = remaining_seconds()
-            if (max_files is not None and attempted >= max_files) or (left is not None and left <= 0.5):
+            if (
+                (max_files is not None and unlinked >= max_files)
+                or (max_scan is not None and scanned >= max_scan)
+                or (left is not None and left <= 0.5)
+            ):
                 pending = True
                 break
-            attempted += 1
+            scanned += 1
             try:
                 io_path = _io_path(path)
                 if not stat.S_ISREG(os.lstat(io_path).st_mode):
@@ -531,6 +589,14 @@ class MappedIndex:
                             io_path.unlink()
                         else:
                             raise
+                    unlinked += 1
+                    locked_streak.pop(file_generation, None)
+            except PermissionError:
+                streak = locked_streak.get(file_generation, 0) + 1
+                locked_streak[file_generation] = streak
+                if gen_lock_limit is not None and streak >= gen_lock_limit:
+                    skipped_generations.add(file_generation)
+                pending = True
             except OSError:
                 pending = True
         _metadata(
@@ -583,6 +649,11 @@ class MappedIndex:
                 if self._page_digest(state, key, first, count) != expected:
                     raise CacheCorrupt("checksum_mismatch")
                 verified += 1
+        except TimeoutError:
+            # A transient pass deadline is not disk corruption; keep verified progress and retry next pass.
+            if verified:
+                _metadata(conn, {"cache_verify_page": str(pages[verified - 1][0]), "cache_verify_after": "0"})
+            return verified, None
         except (OSError, ValueError) as exc:
             reason = str(exc) if isinstance(exc, CacheCorrupt) else "checksum_file_unavailable"
             self.invalidate(state, reason)

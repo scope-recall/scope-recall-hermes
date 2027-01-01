@@ -148,6 +148,11 @@ def check_vector_store(report: DoctorReport, config: Any, binding: InstanceBindi
         details = store.diagnostics()
         if vector.backend != "sqlite":
             details["legacy_backend"] = vector.backend
+        imports = details.get("imports") or ()
+        if imports and all(item.get("state") == "complete" for item in imports):
+            legacy_lancedb = Path(vector.storage_dir) / "lancedb"
+            if legacy_lancedb.is_dir():
+                details["legacy_lancedb_dir_present"] = True
         report.index_metadata = {**(report.index_metadata or {}), "vector_runtime": details}
         if any(item["state"] != "complete" for item in details["imports"]):
             report.capability_gaps.append("vector_import_pending")
@@ -646,6 +651,46 @@ def _collect_bounded_sections(
     return growth, candidates
 
 
+def _read_doctor_status(conn: sqlite3.Connection, transaction, section_budget, timed_out_sections: list[str]):
+    """Read store status with progressive fallbacks so slow source scans do not hide queue health."""
+    status, status_to = _run_with_query_budget(
+        conn,
+        section_budget(2.5),
+        lambda: transaction.status(include_all_projects=True, include_admission=True),
+        None,
+    )
+    if status_to or status is None:
+        timed_out_sections.append("status_admission")
+        status, _ = _run_with_query_budget(
+            conn,
+            section_budget(1.2),
+            lambda: transaction.status(include_all_projects=True, include_admission=False),
+            None,
+        )
+    if status is None:
+        timed_out_sections.append("status_sources")
+        status, _ = _run_with_query_budget(
+            conn,
+            section_budget(1.2),
+            lambda: transaction.status(include_all_projects=True, include_admission=False, include_source_count=False),
+            None,
+        )
+    if status is None:
+        timed_out_sections.append("status_queue_age")
+        status, _ = _run_with_query_budget(
+            conn,
+            max(0.5, section_budget(1.0)),
+            lambda: transaction.status(
+                include_all_projects=True,
+                include_admission=False,
+                include_queue_age=False,
+                include_source_count=False,
+            ),
+            None,
+        )
+    return status
+
+
 def check_storage(report: DoctorReport, binding, data_directory: Path, *, restoring: bool = False) -> bool:
     """Copy the store's queue, source and candidate status onto the report.
 
@@ -665,31 +710,19 @@ def check_storage(report: DoctorReport, binding, data_directory: Path, *, restor
     timed_out_sections: list[str] = []
     growth: tuple[int | None, int | None] = (None, None)
     candidates = None
-    total_deadline = time.monotonic() + _DOCTOR_STORAGE_TOTAL_BUDGET_S
-
-    def section_budget(cap: float = _DOCTOR_SECTION_BUDGET_S) -> float:
-        return min(cap, max(0.0, total_deadline - time.monotonic()))
-
+    core = None
     try:
         core = MemoryCore(CoreConfig(binding), storage=SQLiteStorage(binding, upgrade_on_open=False))
         with core.storage._transaction(
             context, writable=False, remaining_seconds=10, restoring=restoring
         ) as transaction:
+            total_deadline = time.monotonic() + _DOCTOR_STORAGE_TOTAL_BUDGET_S
+
+            def section_budget(cap: float = _DOCTOR_SECTION_BUDGET_S) -> float:
+                return min(cap, max(0.0, total_deadline - time.monotonic()))
+
             conn = transaction._check()
-            status, status_to = _run_with_query_budget(
-                conn,
-                section_budget(3.0),
-                lambda: transaction.status(include_all_projects=True, include_admission=True),
-                None,
-            )
-            if status_to or status is None:
-                timed_out_sections.append("status_admission")
-                status, _ = _run_with_query_budget(
-                    conn,
-                    section_budget(1.5),
-                    lambda: transaction.status(include_all_projects=True, include_admission=False),
-                    None,
-                )
+            status = _read_doctor_status(conn, transaction, section_budget, timed_out_sections)
             if status is None:
                 report.capability_gaps.append("storage_read:TimeoutError")
                 record_check(report, "storage_status", "timed_out", "status query exceeded doctor budget")
@@ -701,6 +734,9 @@ def check_storage(report: DoctorReport, binding, data_directory: Path, *, restor
         report.capability_gaps.append(f"storage_read:{type(exc).__name__}")
         record_check(report, "storage_status", "unavailable", type(exc).__name__)
         return False
+    finally:
+        if core is not None:
+            core.recall_diagnostics.close()
 
     if timed_out_sections:
         report.capability_gaps.append("storage_diagnostics_partial")
@@ -708,7 +744,7 @@ def check_storage(report: DoctorReport, binding, data_directory: Path, *, restor
 
     report.schema_version = status.schema_version
     report.memory_epoch = status.memory_epoch
-    report.sources = status.sources
+    report.sources = None if "status_sources" in timed_out_sections else status.sources
     report.sources_last_24h = growth[0]
     report.sources_last_7d = growth[1]
     report.pending_work = status.pending_work

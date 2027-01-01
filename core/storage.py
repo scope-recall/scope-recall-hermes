@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
@@ -197,14 +198,31 @@ def _finish_claim_index(conn: sqlite3.Connection, deadline: float | None) -> Non
             raise
 
 
-#: Requested memory-map size.  Operations open separate connections, so they do not share SQLite's page cache.
-#: Mapped reads use the system's file cache.  SQLite maps no more than the file holds or its build supports;
-#: remaining pages use ordinary reads, and writes are unchanged.  An I/O error on a mapped page ends the process,
-#: and a mapped file cannot shrink.
-STORE_MMAP_BYTES = 8 << 30
+#: Requested memory-map size.  Mapped reads use the system's file cache; Windows builds cap SQLite mmap at 2 GiB
+#: (MAX_MMAP_SIZE=0x7fff0000), while 64-bit POSIX hosts map up to 32 GiB.
+STORE_MMAP_BYTES = (2 << 30) if os.name == "nt" else ((32 << 30) if sys.maxsize > 2**32 else (8 << 30))
+#: Per-connection SQLite page cache (KiB, negative pragma value) kept warm across reads inside a read_session.
+STORE_CACHE_KIB = 32_768
 
 
-def _ensure_wal(conn: sqlite3.Connection) -> None:
+@dataclass
+class _ReadSession:
+    storage_id: int
+    thread_id: int = field(default_factory=threading.get_ident)
+    conn: sqlite3.Connection | None = None
+    opened_stamp: tuple | None = None
+    in_use: bool = False
+    closed: bool = False
+
+
+_READ_SESSION_LOCAL = threading.local()
+
+
+def _current_read_session() -> _ReadSession | None:
+    return getattr(_READ_SESSION_LOCAL, "session", None)
+
+
+def _ensure_wal(conn: sqlite3.Connection, *, autocheckpoint: int = 2000) -> None:
     """Keep the store in WAL mode, where readers and the writer coexist.
 
     Under the rollback journal a two-second read left a writer "database is
@@ -213,6 +231,10 @@ def _ensure_wal(conn: sqlite3.Connection) -> None:
     runs only on a store this code has verified as its own, outside any
     transaction (where SQLite allows the switch); a concurrent connection can
     make SQLite decline the switch, and the next writable open tries again.
+    Short-deadline interactive hooks disable ``wal_autocheckpoint`` on their
+    connection so a multi-second NTFS checkpoint cannot ambush a live hook
+    inside ``commit()``; worker and maintenance connections keep periodic
+    auto-checkpointing.
     Backups (maintenance/backup.py) already write their snapshot in rollback
     mode, and every read-only open reads a WAL store in every file state.
     """
@@ -222,7 +244,7 @@ def _ensure_wal(conn: sqlite3.Connection) -> None:
     if mode == "wal":
         # WAL mode is crash-safe with synchronous=NORMAL while avoiding per-commit NTFS full flushes that stall leases.
         conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA wal_autocheckpoint=2000")
+        conn.execute(f"PRAGMA wal_autocheckpoint={int(autocheckpoint)}")
 
 
 class SQLiteStorage:
@@ -261,6 +283,7 @@ class SQLiteStorage:
         self.on_upgrade_pending: Callable[[], object] | None = None
         #: Late-bound vector read port owned by the composition root.
         self.entity_vectors: Callable[[], object] | None = None
+        self._last_wal_checkpoint_at: float = 0.0
 
     def _defer_upgrade(self) -> NoReturn:
         """Notify the scheduling owner without replacing the authoritative schema gap."""
@@ -325,6 +348,17 @@ class SQLiteStorage:
             default=None,
         )
 
+    def _drain_pending_closes(self) -> None:
+        """Close every previously failed connection serially under the pending-close lock."""
+        with self.__pending_close_lock:
+            while self.__pending_close:
+                pending = self.__pending_close[-1]
+                try:
+                    pending.close()
+                except BaseException as exc:
+                    raise ContractError("STORAGE_UNAVAILABLE", "connection_cleanup") from exc
+                self.__pending_close.pop()
+
     def _open(
         self,
         mode: TruthDatabaseMode,
@@ -337,20 +371,9 @@ class SQLiteStorage:
         timeout = self._timeout(remaining_seconds)
         # A failed close cannot silently abandon an acquired writer lease. No
         # new connection is opened until the prior close succeeds.
-        while True:
-            with self.__pending_close_lock:
-                pending = self.__pending_close[-1] if self.__pending_close else None
-            if pending is None:
-                break
-            try:
-                pending.close()
-            except BaseException as exc:
-                raise ContractError("STORAGE_UNAVAILABLE", "connection_cleanup") from exc
-            with self.__pending_close_lock:
-                if self.__pending_close and self.__pending_close[-1] is pending:
-                    self.__pending_close.pop()
-                elif pending in self.__pending_close:
-                    self.__pending_close.remove(pending)
+        self._drain_pending_closes()
+        if mode != "ro":
+            self._drop_active_read_session()
         self._path_check()
         if not restoring and not coordinating and upgrade_in_progress(self.binding.data_directory):
             raise ContractError("SCHEMA_UNSUPPORTED", "upgrade_in_progress")
@@ -375,7 +398,9 @@ class SQLiteStorage:
                 # request budgets have already been checked by _timeout.
                 if deadline is not None and left <= 0:
                     raise TruthWriterBusyError()
-                conn = connect_truth_database(self.path, mode=mode, timeout=left, isolation_level=None)
+                conn = connect_truth_database(
+                    self.path, mode=mode, timeout=left, isolation_level=None, check_same_thread=False
+                )
             except TruthWriterBusyError:
                 now = self.monotonic()
                 deadline = now + timeout if deadline is None else deadline
@@ -385,7 +410,13 @@ class SQLiteStorage:
                 time.sleep(_LEASE_POLL_SECONDS)
                 continue
             try:
+                if not restoring and not coordinating and upgrade_in_progress(self.binding.data_directory):
+                    raise ContractError("SCHEMA_UNSUPPORTED", "upgrade_in_progress")
+                if not restoring and restore_pending(self.binding.data_directory):
+                    raise ContractError("RESTORE_UNVERIFIED")
                 conn.execute(f"PRAGMA mmap_size={STORE_MMAP_BYTES}")
+                conn.execute(f"PRAGMA cache_size=-{STORE_CACHE_KIB}")
+                conn.execute("PRAGMA temp_store=MEMORY")
             except BaseException as exc:
                 self._close(conn, exc)
                 raise
@@ -704,11 +735,114 @@ class SQLiteStorage:
                 _STRUCTURAL_STATE[key] = state
         return state
 
-    def _begin_transaction(self, context, writable, remaining_seconds, restoring):
-        """Open and verify a fresh authority snapshot, initializing only outside it."""
-        started = self.monotonic() if remaining_seconds is not None else 0.0
+    def _drop_active_read_session(self) -> None:
+        """Close any idle pooled read handle on this thread before a same-thread write or WAL truncation."""
+        active = _current_read_session()
+        if (
+            active is None
+            or active.storage_id != id(self)
+            or active.thread_id != threading.get_ident()
+            or active.in_use
+            or active.conn is None
+        ):
+            return
+        conn = active.conn
+        active.conn = None
+        active.opened_stamp = None
+        self._close(conn, None)
+
+    @contextmanager
+    def read_session(self) -> Iterator[None]:
+        """Reuse one read-only connection across reads within one request, closing deterministically on exit.
+
+        Each ``read()`` still opens and rolls back its own fresh SQLite snapshot, runs live path/fence/inode checks,
+        and calls ``verify()``; only the repeated open/mmap/cache teardown cost inside one request is avoided, and
+        zero handles outlive the request (preserving Windows file-replacement and restore guarantees).
+        """
+        tid = threading.get_ident()
+        existing = _current_read_session()
+        if (
+            existing is not None
+            and existing.storage_id == id(self)
+            and existing.thread_id == tid
+            and not existing.closed
+        ):
+            yield
+            return
+        session = _ReadSession(storage_id=id(self), thread_id=tid)
+        _READ_SESSION_LOCAL.session = session
+        original = None
+        try:
+            yield
+        except BaseException as exc:
+            original = exc
+            raise
+        finally:
+            session.closed = True
+            _READ_SESSION_LOCAL.session = existing
+            conn = session.conn
+            session.conn = None
+            session.opened_stamp = None
+            if conn is not None:
+                self._close(conn, original)
+
+    def _reuse_session_read(
+        self, session: _ReadSession, remaining_seconds: float | None
+    ) -> tuple[sqlite3.Connection, tuple] | None:
+        conn = session.conn
+        if conn is None:
+            return None
+        timeout = self._timeout(remaining_seconds)
+        self._drain_pending_closes()
+        try:
+            self._path_check()
+            if upgrade_in_progress(self.binding.data_directory):
+                raise ContractError("SCHEMA_UNSUPPORTED", "upgrade_in_progress")
+            if restore_pending(self.binding.data_directory):
+                raise ContractError("RESTORE_UNVERIFIED")
+        except BaseException as exc:
+            session.conn = None
+            session.opened_stamp = None
+            self._close(conn, exc)
+            raise
+        stamp = self._file_stamp()
+        if stamp is None or session.opened_stamp is None or stamp[:3] != session.opened_stamp[:3]:
+            session.conn = None
+            session.opened_stamp = None
+            self._close(conn, None)
+            return None
+        try:
+            conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        except sqlite3.Error:
+            session.conn = None
+            session.opened_stamp = None
+            self._close(conn, None)
+            return None
+        return conn, session.opened_stamp
+
+    def _acquire_connection(
+        self, writable: bool, remaining_seconds: float | None, restoring: bool, session: _ReadSession | None
+    ) -> tuple[sqlite3.Connection, tuple[int, ...] | None, bool]:
+        """Return (conn, opened_stamp, reused) from the active read_session or a fresh open."""
+        if not writable and not restoring and session is not None:
+            reuse = self._reuse_session_read(session, remaining_seconds)
+            if reuse is not None:
+                return reuse[0], reuse[1], True
         opened_stamp = self._file_stamp()
-        conn = self._open("rw" if writable else "ro", remaining_seconds, restoring=restoring)
+        return self._open("rw" if writable else "ro", remaining_seconds, restoring=restoring), opened_stamp, False
+
+    def _begin_transaction(
+        self,
+        context,
+        writable,
+        remaining_seconds,
+        restoring,
+        *,
+        session: _ReadSession | None = None,
+    ) -> tuple[sqlite3.Connection, bool]:
+        """Open (or reuse inside an active read_session) and verify a fresh authority snapshot."""
+        started = self.monotonic() if remaining_seconds is not None else 0.0
+        conn, opened_stamp, reused = self._acquire_connection(writable, remaining_seconds, restoring, session)
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             upgrade = self.upgrade_on_open and not restoring and version in UPGRADE_CHAIN
@@ -719,7 +853,11 @@ class SQLiteStorage:
                 # refusal ahead of opening an authority snapshot.
                 self._defer_upgrade()
             if writable and version == SCHEMA_VERSION:
-                _ensure_wal(conn)
+                interactive_hook = remaining_seconds is not None and remaining_seconds <= 10.0
+                # Re-enable auto-checkpoint if the WAL ever grows past 128 MiB without a worker.
+                if interactive_hook and self._wal_bytes() >= 128 * 1024 * 1024:
+                    interactive_hook = False
+                _ensure_wal(conn, autocheckpoint=0 if interactive_hook else 2000)
             conn.execute("BEGIN IMMEDIATE" if writable else "BEGIN")
             row = self.verify(
                 conn,
@@ -737,19 +875,31 @@ class SQLiteStorage:
                 )
             if upgrade:
                 conn.rollback()
+                if reused and session is not None:
+                    session.conn = None
+                    session.opened_stamp = None
+                    reused = False
                 self._close(conn, None)
                 conn = None
                 if not fits:
                     self._defer_upgrade()
                 self.initialize(remaining_seconds=self._remaining_budget(remaining_seconds, started))
+                opened_stamp = self._file_stamp()
                 conn = self._open(
                     "rw" if writable else "ro", self._remaining_budget(remaining_seconds, started), restoring=restoring
                 )
                 conn.execute("BEGIN IMMEDIATE" if writable else "BEGIN")
                 self.verify(conn)
-            return conn
+            if not writable and not restoring and session is not None and not reused:
+                session.conn = conn
+                session.opened_stamp = opened_stamp
+                reused = True
+            return conn, reused
         except BaseException as exc:
             if conn is not None:
+                if reused and session is not None and session.conn is conn:
+                    session.conn = None
+                    session.opened_stamp = None
                 try:
                     if conn.in_transaction:
                         conn.rollback()
@@ -763,10 +913,27 @@ class SQLiteStorage:
         self, context: TrustedContext, *, writable: bool, remaining_seconds: float | None, restoring: bool = False
     ) -> Iterator[Transaction]:
         self._context_check(context)
-        conn = self._begin_transaction(context, writable, remaining_seconds, restoring)
+        tid = threading.get_ident()
+        active = _current_read_session()
+        session = (
+            active
+            if not writable
+            and not restoring
+            and active is not None
+            and active.storage_id == id(self)
+            and active.thread_id == tid
+            and not active.closed
+            and not active.in_use
+            else None
+        )
+        conn, pooled = self._begin_transaction(context, writable, remaining_seconds, restoring, session=session)
+        if pooled and session is not None:
+            session.in_use = True
         tx = Transaction(conn, context, writable=writable)
         original = None
         mirror = False
+        broken = False
+        post_commit: tuple = ()
         try:
             # A restore can establish its fence while this connection waits
             # for the writer lease. Recheck after acquiring the transaction.
@@ -778,19 +945,53 @@ class SQLiteStorage:
                 tx._assert_committable()
                 conn.commit()
                 mirror = bool(touched)
+                post_commit = tx._take_post_commit()
             else:
                 conn.rollback()
         except BaseException as exc:
             original = exc
+            broken = isinstance(exc, (sqlite3.Error, ContractError))
             try:
                 if conn.in_transaction:
                     conn.rollback()
             except BaseException as cleanup:
+                broken = True
                 _cleanup_error(exc, cleanup, "rollback")
             raise
         finally:
             tx._finish()
-            self._close(conn, original)
+            # Run post-commit disk staging cleanups after SQLite commit but before releasing the writer
+            # lease, closing the TOCTOU window against concurrent staging promotion or backup staging.
+            if post_commit:
+                self._run_post_commit(post_commit, False)
+            try:
+                self._release_tx_conn(conn, pooled, session, broken, original)
+            finally:
+                if mirror:
+                    self._run_post_commit((), True)
+
+    def _release_tx_conn(self, conn, pooled: bool, session, broken: bool, original) -> None:
+        if pooled and session is not None:
+            session.in_use = False
+            try:
+                conn.set_progress_handler(None, 0)
+                conn.set_authorizer(None)
+            except sqlite3.Error:
+                broken = True
+            if broken or session.closed or session.conn is not conn:
+                if session.conn is conn:
+                    session.conn = None
+                    session.opened_stamp = None
+                self._close(conn, original)
+            return
+        self._close(conn, original)
+
+    def _run_post_commit(self, callbacks: tuple, mirror: bool) -> None:
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - Committed truth must not be masked by best-effort disk staging cleanup.
+                pass
         if mirror:
             self._after_commit_deletions()
 
@@ -859,6 +1060,39 @@ class SQLiteStorage:
 
     def read(self, context: TrustedContext, *, remaining_seconds: float | None = None):
         return self._transaction(context, writable=False, remaining_seconds=remaining_seconds)
+
+    def _wal_bytes(self) -> int:
+        wal_path = self.path.with_name(f"{self.path.name}-wal")
+        try:
+            io_wal = extended_path(wal_path) if os.name == "nt" and len(os.fspath(wal_path)) >= 240 else wal_path
+            return int(io_wal.stat().st_size)
+        except OSError:
+            return 0
+
+    def passive_wal_checkpoint(
+        self, context: TrustedContext, *, remaining_seconds: float, min_wal_bytes: int = 8 * 1024 * 1024
+    ) -> bool:
+        """Run a throttled non-blocking PASSIVE WAL checkpoint (and zero-wait TRUNCATE when idle)."""
+        self._context_check(context)
+        wal_bytes = self._wal_bytes()
+        if wal_bytes < min_wal_bytes:
+            return False
+        now = self.monotonic()
+        if wal_bytes < 64 * 1024 * 1024 and self._last_wal_checkpoint_at and now - self._last_wal_checkpoint_at < 30.0:
+            return False
+        conn = self._open("rw", remaining_seconds)
+        try:
+            busy, log_frames, checkpointed = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            self._last_wal_checkpoint_at = self.monotonic()
+            if busy == 0 and log_frames > 0 and checkpointed == log_frames:
+                # Reclaim -wal file size immediately if no reader holds a snapshot; zero wait on contention.
+                conn.execute("PRAGMA busy_timeout=0")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except BaseException as exc:
+            self._close(conn, exc)
+            raise
+        self._close(conn, None)
+        return busy == 0
 
     def truncate_wal(self, context: TrustedContext, *, remaining_seconds: float, restoring: bool = False) -> bool:
         """Copy the write-ahead log into the store and truncate it; whether that was done.

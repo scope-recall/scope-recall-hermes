@@ -32,6 +32,15 @@ from .duplicate_collapse import DistinctContent, note_duplicates
 from .entity_queries import _mention_spans
 from .events import lexical_terms
 from .model_content import withhold_secret_items
+from .overview_storage import (
+    OverviewOptions,
+    broad_horizon_min_months,
+    collect_overview,
+    covered_months,
+    is_broad_horizon_query,
+    overview_item_budget_tokens,
+    overview_window,
+)
 from .recall_budget import (
     estimate_tokens,
     event_admission_order,
@@ -307,7 +316,7 @@ from .recall_restatement import (
     prefer_originals,
     repeated_report_claims,
 )
-from .recall_scope import asks_what_held_before, asks_what_was_said, query_scope, query_time
+from .recall_scope import asks_broad_recap, asks_what_held_before, asks_what_was_said, query_scope, query_time
 from .recall_trace import note_candidate, note_gatekeeper, note_removed, snapshot
 from .retrieval import (
     CandidateRef,
@@ -446,6 +455,20 @@ def _said_after(obj: RetrievedObject, moment: str) -> bool:
         return False
 
 
+def _effective_now(context: SearchContext) -> str:
+    """Anchor relative time expressions and turn cutoffs to min(now, as_of) when as_of is supplied."""
+    if context.as_of is None:
+        return context.now
+    try:
+        now_c = canonical_time(context.now)
+        as_of_c = canonical_time(context.as_of)
+    except ContractError:
+        return context.as_of
+    if now_c is not None and as_of_c is not None:
+        return context.as_of if as_of_c < now_c else context.now
+    return context.as_of
+
+
 def _identifiers_match(
     tx, candidate: CandidateRef, context: SearchContext, obj: RetrievedObject, question: str
 ) -> bool:
@@ -455,6 +478,12 @@ def _identifiers_match(
         query = context.scope.rest
     elif candidate.source == "dated" and context.time is not None:
         query = context.time.rest
+    elif candidate.source == "overview":
+        qt = context.time or query_time(
+            context.query, now=_effective_now(context), zone=context.zone, include_broad=True
+        )
+        if qt is not None:
+            query = qt.rest
     return identifiers_compatible(query, obj.content, numbered_urls=not context.focus_refs) and not conflicting_record(
         tx, context, obj, query=question
     )
@@ -529,6 +558,11 @@ def _is_narrow_time_window(windows: tuple[tuple[str, str], ...], *, max_days: in
         if span <= timedelta(0) or span > limit:
             return False
     return True
+
+
+def _has_narrow_time(working: SearchContext) -> bool:
+    """Whether ``working.time`` names a narrow date window rather than a multi-month/yearly horizon."""
+    return working.time is not None and _is_narrow_time_window(working.time.windows)
 
 
 def _weighed_by_time(
@@ -648,7 +682,7 @@ def _ephemeral_auto_event(
         return False
     if non_dialog and not _is_same_session_candidate(tx, obj, context):
         return True
-    if context.time is not None or not callable(
+    if _has_narrow_time(context) or not callable(
         checker := getattr(storage_reader, "consolidated_ungrounded_event", None)
     ):
         return False
@@ -672,7 +706,8 @@ def _ephemeral_auto_event(
 def _lexical_seed_focus(tx, query: str, *, remaining: float) -> set[str]:
     """Focus terms used to confirm claims expanded out of weaker lexical event seeds."""
     focus = set(asked_terms(query) or meaningful_query_terms(query))
-    if focus and hasattr(tx, "_cache"):
+    remembers = getattr(tx, "remembers", False)
+    if focus and (remembers() if callable(remembers) else bool(remembers)):
         freqs, corpus_size = _corpus_term_stats(tx, query, remaining=remaining)
         if freqs is not None and corpus_size >= MATURE_CORPUS_SIZE:
             _, specific, _ = query_term_information(focus, query, freqs, corpus_size)
@@ -1050,7 +1085,13 @@ class RetrievalPipeline(RecallChannels):
         neighbor_cap = MAX_AUTO_NEIGHBORS_PER_SEED if context.automatic_injection else None
         per_seed = 0
         limit = context.limits.relation_objects - relation.inspected
-        for candidate in self.storage_reader.related(tx, seed, limit=limit):
+        neighbors = tuple(self.storage_reader.related(tx, seed, limit=limit))
+        prefetch = getattr(self.storage_reader, "prefetch", None)
+        if prefetch is not None and neighbors:
+            unseen = tuple(item for item in neighbors if item.key not in seen)
+            if unseen:
+                prefetch(tx, unseen, context)
+        for candidate in neighbors:
             relation.inspected += 1
             bound_reached = relation.inspected >= context.limits.relation_objects
             if self._remaining(context) <= 0:
@@ -1276,7 +1317,10 @@ class RetrievalPipeline(RecallChannels):
         kept: list[tuple[CandidateRef, RetrievedObject]] = []
         oversized: list[tuple[CandidateRef, RetrievedObject]] = []
         total_tokens = 0
-        for candidate, original in event_admission_order(ranked, limits):
+        ordered_ranked = (
+            ranked if (context is not None and context.mode == "overview") else event_admission_order(ranked, limits)
+        )
+        for candidate, original in ordered_ranked:
             if len(kept) >= limits.max_items:
                 break
             item = clues.get(candidate.key, original) if clues else original
@@ -1319,7 +1363,16 @@ class RetrievalPipeline(RecallChannels):
         # A historical or as-of read is left as it was: the time a question names is read for a recall of what holds
         # now, and no channel searches it or weighs by it otherwise.
         reads_time = context.mode not in {"history", "as_of"}
-        time = query_time(context.query, now=context.now, zone=context.zone) if reads_time else None
+        time = (
+            query_time(
+                context.query,
+                now=_effective_now(context),
+                zone=context.zone,
+                include_broad=context.mode == "overview",
+            )
+            if reads_time
+            else None
+        )
         started = self.clock.monotonic()
         deadline = context.deadline
         outer = current_request_deadline()
@@ -1342,19 +1395,29 @@ class RetrievalPipeline(RecallChannels):
 
     def _search(self, working: SearchContext, timings: RecallTimings, *, release_deadline: float) -> RetrievalResult:
         """Read optional channels within the reserved retrieval window."""
-        if self._remaining(working) <= 0:
+        rem = self._remaining(working)
+        if rem <= 0:
             return _empty_result(working, "deadline_exceeded")
         gaps: list[str] = []
         try:
-            with self.storage.read(
-                working.trusted_context, remaining_seconds=max(self._remaining(working), 0.001)
-            ) as tx:
+            with self.storage.read(working.trusted_context, remaining_seconds=max(rem, 0.001)) as tx:
                 mode, private_marker = private.recall_state(tx, working.trusted_context, self._policy_now())
                 if mode == "full":
                     return _empty_result(working, "private_mode:full")
                 working = replace(working, current_source_refs=current_prompt_refs(tx, working.current_source_refs))
                 snapshot(tx, working)
                 epoch = self.storage_reader.epoch(tx)
+                if working.mode == "overview":
+                    hydrated, seed_count = self._collect_overview(tx, working, gaps, timings=timings)
+                    with timings.measure("select"):
+                        selection = self._select_overview(tx, working, hydrated, gaps)
+                    withheld = note_superseded_evidence(tx, gaps)
+                    return replace(
+                        self._result(
+                            working, epoch, selection, gaps, seed_count, len(hydrated), self._admission_query(working)
+                        ),
+                        withheld_evidence=tuple(sorted(withheld)),
+                    )
                 route = self._automatic_route(tx, working)
                 relation = _RelationPass()
                 joined = []
@@ -1491,14 +1554,161 @@ class RetrievalPipeline(RecallChannels):
                 if gap.startswith("deadline_exceeded") and self._remaining(working) > 0
                 else gap
             )
+        if (
+            not working.automatic_injection
+            and working.mode in {"current", "history"}
+            and working.scope is None
+            and is_broad_horizon_query(working)
+            and self._remaining(working) > 0.15
+        ):
+            target_min = max(3, working.limits.max_items // 2)
+            if len(hydrated) < target_min or len(
+                covered_months(hydrated, window=overview_window(working), zone=working.zone)
+            ) < broad_horizon_min_months(working):
+                self._blend_broad_overview(tx, working, hydrated, gaps)
         return hydrated, seed_count, working
+
+    def _collect_overview(
+        self, tx, working: SearchContext, gaps: list[str], *, timings: RecallTimings
+    ) -> tuple[list[tuple[CandidateRef, RetrievedObject]], int]:
+        """Dedicated fast time-stratified overview collection without lexical/vector/relation overhead."""
+        if not isinstance(self.storage_reader, RetrievalStorage):
+            return [], 0
+        with timings.measure("collect"):
+            try:
+                with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0, steps=50_000):
+                    return collect_overview(
+                        tx,
+                        working,
+                        self.storage_reader,
+                        clock=self.clock,
+                        gaps=gaps,
+                        options=OverviewOptions(
+                            limit=working.limits.max_items,
+                            admit=lambda cand: self._hydrate_admit(tx, cand, working),
+                        ),
+                    )
+            except sqlite3.OperationalError as exc:
+                if not candidate_sql_interrupted(exc):
+                    raise
+                gaps.append("deadline_exceeded_collect")
+                return [], 0
+
+    def _select_overview(
+        self,
+        tx,
+        working: SearchContext,
+        hydrated: list[tuple[CandidateRef, RetrievedObject]],
+        gaps: list[str],
+    ) -> _SelectOutput:
+        """Apply secret, private, duplicate, and budget fences while preserving stratified timeline order."""
+        distinct = DistinctContent()
+        safe = withhold_secret_items(hydrated, gaps, content=lambda pair: pair[1])
+        note_removed(hydrated, safe, "secret")
+        visible = visible_query_pairs(tx, safe, working, now=self._policy_now(), for_gatekeeper=False)
+        note_removed(safe, visible, "private_or_muted")
+        pool = distinct.filtered(visible)
+        note_removed(visible, pool, "duplicate")
+        if working.packet_selection:
+            ranked = pool[: max(working.limits.max_items * 2, 24)]
+        else:
+            ranked = self._apply_budget(pool, working.limits, gaps, context=working)
+        note_removed(pool, ranked, "budget")
+        note_duplicates(gaps, distinct.collapsed)
+        query_items = tuple(obj for _candidate, obj in ranked)
+        query_keys = frozenset(cand.key for cand, _ in ranked)
+        return _SelectOutput(ranked=ranked, query_items=query_items, overflow=(), query_keys=query_keys)
+
+    @staticmethod
+    def _broad_overview_needs_affinity(working: SearchContext) -> bool:
+        """Require strict lexical affinity unless the non-temporal remainder is a pure macro recap."""
+        qt = working.time or query_time(
+            working.query, now=_effective_now(working), zone=working.zone, include_broad=True
+        )
+        rest = qt.rest.strip() if qt is not None else working.query.strip()
+        return bool(rest) and not asks_broad_recap(rest)
+
+    def _blend_broad_overview(
+        self,
+        tx,
+        working: SearchContext,
+        hydrated: list[tuple[CandidateRef, RetrievedObject]],
+        gaps: list[str],
+    ) -> None:
+        """Soft-land sparse or month-skewed broad explicit current/history recalls onto stratified milestones."""
+        if not isinstance(self.storage_reader, RetrievalStorage):
+            return
+        if hard_identifiers(working.query) or code_identifiers(working.query):
+            return
+        require_affinity = self._broad_overview_needs_affinity(working)
+        existing_months = covered_months(hydrated, window=overview_window(working), zone=working.zone)
+        min_months = broad_horizon_min_months(working)
+        target_min = max(3, working.limits.max_items // 2)
+        skew_fill = len(existing_months) < min_months and len(hydrated) >= target_min
+        max_direct_item = max(600, working.limits.budget_tokens // 4)
+        compact_scores = sorted(
+            (
+                cand.fusion_score
+                for cand, obj in hydrated
+                if cand.fusion_score > 0 and overview_item_budget_tokens(obj) <= max_direct_item
+            ),
+            reverse=True,
+        )
+        scores = compact_scores or sorted(
+            (cand.fusion_score for cand, _ in hydrated if cand.fusion_score > 0), reverse=True
+        )
+        if not scores:
+            base_score = 0.015
+        elif skew_fill or not compact_scores:
+            # Keep leading compact direct hits; place missing-month milestones before any giant raw transcript.
+            keep_direct = min(len(scores), max(2, working.limits.max_items // 3))
+            base_score = max(1e-4, scores[keep_direct - 1] - 1e-5) if compact_scores else max(0.015, scores[0] + 1e-5)
+        else:
+            base_score = min(0.015, scores[-1] * 0.85)
+        try:
+            with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0, steps=50_000):
+                extra, _ = collect_overview(
+                    tx,
+                    working,
+                    self.storage_reader,
+                    clock=self.clock,
+                    gaps=gaps,
+                    options=OverviewOptions(
+                        limit=working.limits.max_items,
+                        base_score=base_score,
+                        require_affinity=require_affinity,
+                        admit=lambda cand: self._hydrate_admit(tx, cand, working),
+                    ),
+                )
+        except sqlite3.OperationalError as exc:
+            if not candidate_sql_interrupted(exc):
+                raise
+            if "deadline_exceeded_collect" not in gaps:
+                gaps.append("deadline_exceeded_collect")
+            return
+        known = {cand.key for cand, _ in hydrated}
+        to_add: list[tuple[CandidateRef, RetrievedObject]] = []
+        for pair in extra:
+            if pair[0].key in known:
+                continue
+            if skew_fill:
+                item_months = covered_months([pair], zone=working.zone)
+                if item_months and item_months <= existing_months:
+                    continue
+            to_add.append(pair)
+            known.add(pair[0].key)
+        if to_add and len(existing_months) < min_months:
+            for idx, (cand, obj) in enumerate(hydrated):
+                if cand.source != "exact_ref" and overview_item_budget_tokens(obj) > max_direct_item:
+                    hydrated[idx] = (replace(cand, fusion_score=min(cand.fusion_score, base_score * 0.5)), obj)
+        hydrated.extend(to_add)
 
     def _collect_requested_reply(self, tx, working, hydrated, gaps):
         """When attribution was requested, admit a matching public assistant reply for review."""
         if (
             not _asks_for_assistant(working.query)
             or working.scope is not None
-            or working.time is not None
+            or _has_narrow_time(working)
             or any(_assistant_reply(obj) and not _is_ack_stub(obj.content) for _, obj in hydrated)
             or not isinstance(self.storage_reader, RetrievalStorage)
         ):
@@ -1571,8 +1781,8 @@ class RetrievalPipeline(RecallChannels):
         try:
             with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
                 return self.storage_reader.lexical(tx, working, limit=limit, among=among)
-        except sqlite3.OperationalError as exc:
-            if not candidate_sql_interrupted(exc):
+        except (TimeoutError, sqlite3.OperationalError) as exc:
+            if not (isinstance(exc, TimeoutError) or candidate_sql_interrupted(exc)):
                 raise
             gaps.append(gap)
             return ()
@@ -1667,7 +1877,7 @@ class RetrievalPipeline(RecallChannels):
         """Find bounded multi-hop chains of original assertions across sparse or dense stores."""
         if (
             not working.automatic_injection
-            or working.time is not None
+            or _has_narrow_time(working)
             or working.scope is not None
             or not (ends_asking(working.query) or asks_without_answering(working.query))
             or not hydrated
@@ -1686,11 +1896,13 @@ class RetrievalPipeline(RecallChannels):
         q_stems = _question_semantic_stems(question)
         known = {cand.key: (cand, obj) for cand, obj in hydrated}
         budget = min(8, remaining_objects) if sparse else min(80, remaining_objects * 4)
+        probes_left = 6 if sparse else 12
 
         def sources(query, terms=None, *, per_hop_limit: int = 4):
-            nonlocal budget
-            if budget <= 0 or self._remaining(working) <= _SPARSE_JOIN_FALLBACK_RESERVE_SECONDS:
+            nonlocal budget, probes_left
+            if budget <= 0 or probes_left <= 0 or self._remaining(working) <= _SPARSE_JOIN_FALLBACK_RESERVE_SECONDS:
                 return ()
+            probes_left -= 1
             found = self._lexical_before_cutoff(
                 tx,
                 replace(working, query=query),
@@ -1759,22 +1971,37 @@ class RetrievalPipeline(RecallChannels):
         try:
             from .summary_storage import previous_conversation_scope
 
-            if query_scope(working.query, now=working.now, zone=working.zone, entries={}) is not None:
+            eff_now = _effective_now(working)
+            if query_scope(working.query, now=eff_now, zone=working.zone, entries={}) is not None:
                 entries = getattr(getattr(tx, "registry", None), "entries", None)
                 names = (
                     {entry_id: str(value.get("name") or entry_id) for entry_id, value in entries().items()}
                     if callable(entries)
                     else {}
                 )
-                scope = query_scope(working.query, now=working.now, zone=working.zone, entries=names)
+                scope = query_scope(working.query, now=eff_now, zone=working.zone, entries=names)
                 if scope is not None and not asks_what_was_said(scope.rest):
                     scope = None
             if scope is None:
-                scope = previous_conversation_scope(tx, working.query, now=working.now)
+                scope = previous_conversation_scope(tx, working.query, now=eff_now)
         except Exception as exc:  # noqa: BLE001 - a failed optional scope lookup leaves the original query intact.
             gaps.append(f"scope_unreadable:{type(exc).__name__}")
             scope = None
         return working if working.scope == scope else replace(working, scope=scope)
+
+    def _gate_reserve_seconds(self, working: SearchContext, remaining_work: float) -> float:
+        """Reserve scoring headroom for active automatic gatekeepers without starving collection."""
+        gate_active = (
+            working.automatic_injection
+            and self._effective_gatekeeper is not None
+            and getattr(self._effective_gatekeeper, "is_off", False) is not True
+        )
+        if not gate_active or remaining_work < 1.8:
+            return 0.0
+        if getattr(self._effective_gatekeeper, "prefers_local_scorer", False):
+            # Local ONNX scoring completes in ~150-300 ms; keep collection headroom for 2s+ embedding round trips.
+            return min(remaining_work * 0.18, 0.70)
+        return min(remaining_work * 0.32, 1.35)
 
     def _collect_rounds(
         self,
@@ -1810,12 +2037,7 @@ class RetrievalPipeline(RecallChannels):
                 if remaining_work >= 1.0
                 else min(remaining_work / 2, release_reserve_seconds(working.limits.max_items) / 4)
             )
-            gate_active = (
-                working.automatic_injection
-                and self._effective_gatekeeper is not None
-                and getattr(self._effective_gatekeeper, "is_off", False) is not True
-            )
-            gate_reserve = min(remaining_work * 0.32, 1.35) if gate_active and remaining_work >= 1.8 else 0.0
+            gate_reserve = self._gate_reserve_seconds(working, remaining_work)
             collecting = replace(round_context, deadline=round_context.deadline - hydration - gate_reserve)
             attempted: set[tuple[str, str, int]] = set()
 
@@ -1844,13 +2066,40 @@ class RetrievalPipeline(RecallChannels):
                 return cutoff
 
             prior_hydration = timings.stages["hydrate"]
+            salvage_state: dict[str, bool] = {}
             with (
                 timings.measure("collect"),
                 using_request_deadline(self._deadline(collecting)),
             ):
                 seeds = self._collect(
-                    tx, collecting, gaps, seen=seen, budget=budget, prefetched=prefetched, on_ready=hydrate_ready
+                    tx,
+                    collecting,
+                    gaps,
+                    seen=seen,
+                    budget=budget,
+                    prefetched=prefetched,
+                    on_ready=hydrate_ready,
+                    salvage_state=salvage_state,
                 )
+                if (
+                    not seeds
+                    and salvage_state.get("sql_timed_out_empty")
+                    and gate_reserve > 0.0
+                    and self._remaining(round_context) - hydration > 0.35
+                ):
+                    # SQL timed out empty before vector ran in this round; reclaim most of the otherwise unused
+                    # gatekeeper reserve to salvage vector candidates while preserving deadline_exceeded_collect.
+                    salvage_gate_margin = min(gate_reserve * 0.4, 0.30)
+                    salvage_ctx = replace(
+                        round_context, deadline=round_context.deadline - hydration - salvage_gate_margin
+                    )
+                    if self._remaining(salvage_ctx) > 0.10:
+                        with using_request_deadline(self._deadline(salvage_ctx)):
+                            rescued = self._collect_vector_salvage(
+                                tx, salvage_ctx, gaps, seen=seen, budget=budget, prefetched=prefetched
+                            )
+                        if rescued:
+                            seeds = rescued
             timings.stages["collect"] -= timings.stages["hydrate"] - prior_hydration
             seed_count += len(seeds)
             seen.update(candidate.key for candidate in seeds)
@@ -1944,21 +2193,30 @@ class RetrievalPipeline(RecallChannels):
         else:
             seeds = all_seeds
         hop_context = working if expand_context is None else expand_context
-        with using_request_deadline(self._deadline(hop_context)):
-            expanded = [
-                candidate
-                for candidate in self._expand(
-                    tx,
-                    hop_context,
-                    seeds,
-                    gaps,
-                    echoes=echoes,
-                    held_keys=frozenset(item.key for item in held),
-                    extra_seen=frozenset(known),
-                    relation=relation,
-                )
-                if candidate.key not in known
-            ]
+        expanded: list[CandidateRef] = []
+        try:
+            with (
+                using_request_deadline(self._deadline(hop_context)),
+                candidate_sql_cutoff(tx, lambda: self._remaining(hop_context) <= 0, steps=50_000),
+            ):
+                expanded = [
+                    candidate
+                    for candidate in self._expand(
+                        tx,
+                        hop_context,
+                        seeds,
+                        gaps,
+                        echoes=echoes,
+                        held_keys=frozenset(item.key for item in held),
+                        extra_seen=frozenset(known),
+                        relation=relation,
+                    )
+                    if candidate.key not in known
+                ]
+        except sqlite3.OperationalError as exc:
+            if not candidate_sql_interrupted(exc):
+                raise
+            gaps.append("deadline_exceeded_relation")
         # Neighbors discovered before hop_context expired are already cached in tx; materialize them and
         # finish turn pairing within a short tail cap without starving selection/gatekeeper headroom.
         tail_context = working
@@ -1967,10 +2225,21 @@ class RetrievalPipeline(RecallChannels):
             tail_budget = min(0.15, max(0.04, self._remaining(working) * 0.15))
             tail_deadline = min(working.deadline, max(expand_context.deadline, self.clock.monotonic() + tail_budget))
             tail_context = replace(working, deadline=tail_deadline)
-        with using_request_deadline(self._deadline(tail_context)):
-            self._hydrate_all(tx, hydrated, expanded, tail_context, gaps)
-            raised = self._raise_echo_turn(tx, tail_context, hydrated, echoes, gaps)
-            self._resolve_turn_pairs(tx, tail_context, hydrated, gaps, aside_prompts=turn_prompts if hydrated else ())
+        raised: frozenset[tuple[str, str, int]] = frozenset()
+        try:
+            with (
+                using_request_deadline(self._deadline(tail_context)),
+                candidate_sql_cutoff(tx, lambda: self._remaining(tail_context) <= 0, steps=50_000),
+            ):
+                self._hydrate_all(tx, hydrated, expanded, tail_context, gaps)
+                raised = self._raise_echo_turn(tx, tail_context, hydrated, echoes, gaps)
+                self._resolve_turn_pairs(
+                    tx, tail_context, hydrated, gaps, aside_prompts=turn_prompts if hydrated else ()
+                )
+        except sqlite3.OperationalError as exc:
+            if not candidate_sql_interrupted(exc):
+                raise
+            gaps.append("deadline_exceeded_relation")
         return raised
 
     def _visible_turn_reply(
@@ -1991,7 +2260,7 @@ class RetrievalPipeline(RecallChannels):
         ):
             return None, False
         try:
-            with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0):
+            with candidate_sql_cutoff(tx, lambda: self._remaining(working) <= 0, steps=50_000):
                 reply = resolve(tx, seed, now=until)
         except sqlite3.OperationalError as exc:
             if not candidate_sql_interrupted(exc):
@@ -2022,7 +2291,7 @@ class RetrievalPipeline(RecallChannels):
             not callable(resolve)
             or working.mode != "auto"
             or working.scope is not None
-            or working.time is not None
+            or _has_narrow_time(working)
             or asks_what_was_said(working.query)
         ):
             return
@@ -2225,7 +2494,7 @@ class RetrievalPipeline(RecallChannels):
         if self._remaining(working) <= 0:
             gaps.append("deadline_exceeded_relation")
             return frozenset()
-        read = latest_turn(tx, echoes, now=working.now)
+        read = latest_turn(tx, echoes, now=_effective_now(working))
         if read is None:
             return frozenset()
         opened, replies, ended = read
@@ -2526,6 +2795,53 @@ class RetrievalPipeline(RecallChannels):
         elapsed = verdict.elapsed_ms or max(0, int((self.clock.monotonic() - started) * 1000))
         return replace(verdict, backend=backend, elapsed_ms=elapsed)
 
+    @staticmethod
+    def _preserve_overview_spread(
+        reordered: list[tuple[CandidateRef, RetrievedObject]],
+        working: SearchContext,
+    ) -> list[tuple[CandidateRef, RetrievedObject]]:
+        """Keep blended missing-month overview milestones inside max_items after explicit reranking."""
+        if (
+            working.automatic_injection
+            or working.mode not in {"current", "history"}
+            or not any(cand.source == "overview" for cand, _ in reordered)
+        ):
+            return reordered
+        max_items = working.limits.max_items
+        if max_items <= 0 or len(reordered) <= max_items:
+            return reordered
+        window = overview_window(working)
+        top_months = covered_months(reordered[:max_items], window=window, zone=working.zone)
+        if len(top_months) >= broad_horizon_min_months(working):
+            return reordered
+        keep_direct = min(len(reordered), max(2, max_items // 3))
+        preserved = list(reordered[:keep_direct])
+        preserved_keys = {cand.key for cand, _ in preserved}
+        seen_months = covered_months(preserved, window=window, zone=working.zone)
+        for pair in reordered[keep_direct:max_items]:
+            pair_months = covered_months([pair], window=window, zone=working.zone)
+            if pair_months - seen_months:
+                preserved.append(pair)
+                preserved_keys.add(pair[0].key)
+                seen_months.update(pair_months)
+        slots = max(0, max_items - len(preserved))
+        promoted: list[tuple[CandidateRef, RetrievedObject]] = []
+        if slots > 0:
+            for pair in reordered:
+                if pair[0].key in preserved_keys or pair[0].source != "overview":
+                    continue
+                pair_months = covered_months([pair], window=window, zone=working.zone)
+                if pair_months - seen_months:
+                    promoted.append(pair)
+                    preserved_keys.add(pair[0].key)
+                    seen_months.update(pair_months)
+                    if len(promoted) >= slots:
+                        break
+        if not promoted:
+            return reordered
+        rest = [pair for pair in reordered if pair[0].key not in preserved_keys]
+        return [*preserved, *promoted, *rest]
+
     def _apply_gatekeeper_explicit(
         self,
         pool: list[tuple[CandidateRef, RetrievedObject]],
@@ -2558,6 +2874,7 @@ class RetrievalPipeline(RecallChannels):
                 preserve_close=_ranks_current_values(working),
             )
         reordered = self._order_gate_evidence(reordered, pool, working, in_window)
+        reordered = self._preserve_overview_spread(reordered, working)
         reviewed_keys = {cand.key for cand, _ in reordered if cand.key in by_key}
         note_gatekeeper(
             backend=verdict.backend,
@@ -2960,6 +3277,8 @@ class RetrievalPipeline(RecallChannels):
         except sqlite3.OperationalError as exc:
             if not candidate_sql_interrupted(exc):
                 raise
+            if "deadline_exceeded_select" not in gaps:
+                gaps.append("deadline_exceeded_select")
             return ordered, frozenset(), {}
 
     @staticmethod
@@ -2973,7 +3292,7 @@ class RetrievalPipeline(RecallChannels):
             return pool
         paired_replies = (
             {f"{cand.ref}@{cand.revision}" for cand, obj in pool if "turn_prompt" in dict(obj.metadata)}
-            if working.time is None
+            if not _has_narrow_time(working)
             else set()
         )
         non_bare: list[tuple[CandidateRef, RetrievedObject]] = []
@@ -3544,7 +3863,7 @@ class RetrievalPipeline(RecallChannels):
             not ranked
             or len(ranked) >= release_limit
             or working.scope is not None
-            or working.time is not None
+            or _has_narrow_time(working)
             or not isinstance(self.storage_reader, RetrievalStorage)
         ):
             return False
@@ -3637,7 +3956,11 @@ class RetrievalPipeline(RecallChannels):
         needs = () if selection.gate_decided_empty or all_clues else unmet_needs(working.query, non_clue_items)
         if items and not query_items:
             needs = (*needs, "query_evidence_missing")
-        answers = answering(question, non_clue_items) if working.scope is None and not all_clues else Answers(False, ())
+        answers = (
+            answering(question, non_clue_items)
+            if working.scope is None and working.mode != "overview" and not all_clues
+            else Answers(False, ())
+        )
         sources = {root for item in answers.items for root in evidence_roots(item)}
         if not query_items or all_clues:
             answerability = "unknown"

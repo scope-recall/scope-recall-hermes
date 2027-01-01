@@ -227,6 +227,12 @@ def _serve_until_idle(home: Path, host: str, env_file: Path | None, idle: float,
     unsure = 0
     try:
         while not stopped.wait(min(IDLE_CHECK_SECONDS, idle)):
+            try:
+                from ...vector.sqlite_store import release_stale_readonly_mappings
+
+                release_stale_readonly_mappings()
+            except Exception:  # noqa: BLE001 - periodic mmap reap is best-effort hygiene
+                pass
             package = _package_state()
             if configured:
                 from .store_service import library_minutes

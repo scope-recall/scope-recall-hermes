@@ -111,25 +111,16 @@ class Prefetch:
         finally:
             self._adapter._lock.release()
         started = core.clock.monotonic()
-        read_mode = getattr(core, "private_mode", None)
         if direct_owner_cli(identity) and command:
-            mode = read_mode(context) if callable(read_mode) else None
-            return f"Scope Recall recording mode: {mode or 'none'}."
-        # An entry state that cannot be read is treated like a pause: nothing is recalled or injected, and the
-        # reason stays in the diagnostics (e.g. SCHEMA_UNSUPPORTED while another process upgrades the store).
-        try:
-            paused = core.entry_state(context)[0] == "paused"
-        except ContractError as exc:
-            paused, reason = True, f"entry_state_unavailable:{exc.code}"
-        except (sqlite3.Error, OSError, ValueError, RuntimeError):
-            paused, reason = True, "entry_state_unavailable"
-        else:
-            reason = "entry_state:paused"
-        if paused:
-            self._adapter._diagnostics.last_prefetch_skip_reason = reason
-            self._adapter._diagnostics.capability_gaps = (*self._adapter._diagnostics.capability_gaps, reason)
+            return self._cli_command_mode(core, context)
+        skip_reason = self._entry_unavailable_reason(core, context)
+        if skip_reason is not None:
+            self._record_skip(skip_reason)
             return ""
-        mode = read_mode(context) if callable(read_mode) else None
+        mode, mode_error = self._read_private_mode(core, context)
+        if mode_error is not None:
+            self._record_skip(mode_error)
+            return ""
         notice = notice_for_mode(mode) or ""
         if removed:
             notice = "\n".join(part for part in (notice, f"private_spans_removed:{removed}") if part)
@@ -144,6 +135,46 @@ class Prefetch:
             wall_deadline=wall_deadline,
             request_timed=hook_started_at is not None,
         )
+
+    def _cli_command_mode(self, core, context) -> str:
+        """Report the current recording mode for a direct CLI command, failing honestly if unreadable."""
+        mode, mode_error = self._read_private_mode(core, context)
+        if mode_error is not None:
+            self._record_skip(mode_error)
+            return "Scope Recall recording mode: unavailable."
+        return f"Scope Recall recording mode: {mode or 'none'}."
+
+    def _record_skip(self, reason: str) -> None:
+        self._adapter._diagnostics.last_prefetch_skip_reason = reason
+        self._adapter._diagnostics.capability_gaps = (*self._adapter._diagnostics.capability_gaps, reason)
+
+    @staticmethod
+    def _entry_unavailable_reason(core, context) -> str | None:
+        """Return a skip reason if the entry is paused or its state cannot be read."""
+        try:
+            return "entry_state:paused" if core.entry_state(context)[0] == "paused" else None
+        except ContractError as exc:
+            return f"entry_state_unavailable:{exc.code}"
+        except TimeoutError:
+            return "entry_state_unavailable:DEADLINE_EXCEEDED"
+        except (sqlite3.Error, OSError, ValueError, RuntimeError):
+            return "entry_state_unavailable"
+
+    @staticmethod
+    def _read_private_mode(core, context) -> tuple[str | None, str | None]:
+        """Read ``private_mode`` without letting transient store locks escape prefetch."""
+        read_mode = getattr(core, "private_mode", None)
+        if not callable(read_mode):
+            return None, None
+        try:
+            mode = read_mode(context)
+            return (mode if isinstance(mode, str) else None), None
+        except ContractError as exc:
+            return None, f"private_mode_unavailable:{exc.code}"
+        except TimeoutError:
+            return None, "private_mode_unavailable:DEADLINE_EXCEEDED"
+        except (sqlite3.Error, OSError, ValueError, RuntimeError):
+            return None, "private_mode_unavailable"
 
     def _deliver(self, query, state, *, wall_deadline: float, request_timed: bool):
         """Prepare and confirm the ordinary turn after its source and privacy checks."""

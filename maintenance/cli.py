@@ -722,6 +722,14 @@ def _upgrade_store(args: argparse.Namespace) -> int:
     except ContractError as exc:
         result.update(status="not_upgraded", error=exc.field or exc.code, detail=exc.field)
         code = 2
+    except TimeoutError as exc:
+        result.update(
+            status="not_upgraded",
+            error="store_busy",
+            detail=type(exc).__name__,
+            hint="close active store read transactions and stop other store writers, then retry upgrade-store",
+        )
+        code = 2
     except (BackupError, OSError) as exc:
         result.update(status="not_upgraded", error="snapshot_or_upgrade_io", detail=type(exc).__name__)
         code = 2

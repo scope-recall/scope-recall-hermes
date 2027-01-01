@@ -386,14 +386,14 @@ def _take_review_head(
         obj = pair[1]
         if obj.kind == "event" and obj.origin == "assistant_visible" and asst_ref() >= head_asst_cap:
             continue
-        if obj.kind != "event" and head_claims >= 3:
+        if obj.kind != "event" and pair[0].source != "overview" and head_claims >= 3:
             continue
         root = _single_source_evidence_root(obj)
         if root and pair[0].source != "exact_ref" and root_counts.get(root, 0) >= 2:
             continue
         take(pair)
         count += 1
-        head_claims += int(obj.kind != "event")
+        head_claims += int(obj.kind != "event" and pair[0].source != "overview")
 
 
 def _take_review_tail(
@@ -418,17 +418,20 @@ def _take_review_tail(
         if (
             len(selected) < limit
             and not root_full
-            and _review_pool_fits(
-                tx,
-                pair[1],
-                session_counts,
-                per_session=per_session,
-                counts=(tail_claims, asst_ref()),
-                limits=(4, effective_max_asst),
+            and (
+                pair[0].source == "overview"
+                or _review_pool_fits(
+                    tx,
+                    pair[1],
+                    session_counts,
+                    per_session=per_session,
+                    counts=(tail_claims, asst_ref()),
+                    limits=(4, effective_max_asst),
+                )
             )
         ):
             take(pair)
-            tail_claims += int(pair[1].kind != "event")
+            tail_claims += int(pair[1].kind != "event" and pair[0].source != "overview")
         else:
             deferred.append(pair)
     return deferred

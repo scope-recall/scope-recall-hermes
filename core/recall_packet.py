@@ -20,7 +20,6 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from typing import Literal, Protocol, cast
 
@@ -30,12 +29,27 @@ from .background_context import is_background, mark_background
 from .entity_queries import fence_entity_query
 from .model_content import withhold_secret_items
 from .recall_budget import (
+    _BARE_MARKER_PREFIXES as _BARE_MARKER_PREFIXES,
+)
+from .recall_budget import (
+    _MAX_GAPS as _MAX_GAPS,
+)
+from .recall_budget import (
     RerankedCandidate,
     canonical_render_json,
     estimate_tokens,
     event_admission_order,
     release_reserve_seconds,
     rerank_fallback,
+)
+from .recall_budget import (
+    public_gaps as public_gaps,
+)
+from .recall_budget import (
+    public_marker as public_marker,
+)
+from .recall_budget import (
+    public_needs as public_needs,
 )
 from .recall_channels import candidate_sql_cutoff, candidate_sql_interrupted
 from .recall_diagnostics import RECALL_DIAGNOSTIC_PREFIX, RecallDiagnostics, RecallTimings
@@ -88,24 +102,10 @@ _AUTHORITY_GAP_PREFIXES = ("sqlite_unavailable",)
 #: background dropped by the budget, and a day the question names that could not be read (``scope_unreadable``),
 #: which recalls the question as one that names no day.
 _INCOMPLETE_GAP_PREFIXES = ("deadline_exceeded", "sqlite_unavailable", "sqlite_candidate_error")
-#: Markers published as their bare prefix, so diagnostics stay useful without
-#: refs consuming the packet budget.  Everything else passes through intact.
-_BARE_MARKER_PREFIXES = frozenset(
-    {
-        "budget_token_cap",
-        "budget_packet_cap",
-        "budget_oversized",
-        "expandable",
-        "stale_candidate",
-        "revision_changed",
-        "resume_state_unverified",
-    }
-)
 _MAX_PACKET_ITEM_CHARS = 12000
 _MAX_APPLICABILITY_CHARS = 2048
 _MAX_ORIGIN_CHARS = 80
 _MAX_EVIDENCE_REFS = 32
-_MAX_GAPS = 16
 _MAX_RENDER_PREPARED = 64
 _RENDER_CONTEXT_SCHEMA = "scope-recall.recall_context/1.1"
 # Same width as ``RecallDiagnostics.record`` refs (the prefix + 16 hex),
@@ -127,21 +127,6 @@ def isolate_recall_packet(packet: RecallPacket) -> RecallPacket:
 
 
 # -- public vocabulary --------------------------------------------------------
-
-
-def public_marker(value: object) -> str:
-    if type(value) is not str:
-        return "diagnostic_invalid"
-    prefix = value.split(":", 1)[0]
-    return prefix if prefix in _BARE_MARKER_PREFIXES else value[:160]
-
-
-def public_gaps(values) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(public_marker(value) for value in values if value))[:_MAX_GAPS]
-
-
-def public_needs(values) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(public_marker(value) for value in values if value))[:8]
 
 
 def envelope_tokens(packet: RecallPacket, *, include_diagnostic_ref: bool = True) -> int:
@@ -535,6 +520,14 @@ class RecallPacketCompiler:
                 self._clock,
             )
         if draft.withheld_evidence or extended["gaps"] != packet["gaps"]:
+            if (
+                extended is not packet
+                and envelope_tokens(extended) > limits.budget_tokens
+                and envelope_tokens(extended, include_diagnostic_ref=False) > limits.budget_tokens
+            ):
+                # Overflow gap additions pushed the extended packet past budget; drop the optional
+                # overflow item instead of letting bounded_packet wipe already-verified items.
+                extended = packet
             extended = bounded_packet(extended, limits.budget_tokens)
         self._note_selection(verified, extended)
         if extended is not packet:
@@ -629,8 +622,9 @@ class RecallPacketCompiler:
             if not intervals:
                 return fresh
             admitted = (
-                visible_evidence(tx, query_evidence_roots(tx, candidate, fresh), now=now)
-                if context.mode in {"auto", "current"}
+                visible_query_object(tx, candidate.key)
+                and visible_evidence(tx, query_evidence_roots(tx, candidate, fresh), now=now)
+                if context.mode in {"auto", "current", "method", "overview"}
                 else _unblocked_by_private_mode(tx, candidate, fresh, now=now)
             )
         if not admitted:
@@ -667,11 +661,18 @@ class RecallPacketCompiler:
         try:
             with self._read(storage, read_context) as tx:
                 retracted = self._retracted(tx, context)
-                draft.note_epoch(self.storage_reader.epoch(tx), "epoch_changed", retracted=retracted)
-                self._prefetch(tx, read_context, ranked)
+                if draft.note_epoch(self.storage_reader.epoch(tx), "epoch_changed", retracted=retracted):
+                    return draft.discard(ranked)
+                one_item = release_reserve_seconds(1)
+                prefetch_cutoff = max(read_context.deadline, context.deadline - 2 * one_item - render_reserve - 0.005)
+                try:
+                    with candidate_sql_cutoff(tx, lambda: self._clock.monotonic() >= prefetch_cutoff, steps=50_000):
+                        self._prefetch(tx, read_context, ranked)
+                except sqlite3.OperationalError as exc:
+                    if not candidate_sql_interrupted(exc):
+                        raise
                 cutoff = read_context.deadline
                 prefetched_at = self._clock.monotonic()
-                one_item = release_reserve_seconds(1)
                 cold_prefetch = (
                     cutoff - prefetched_at <= 0.001
                     and context.deadline - prefetched_at >= 2 * one_item + render_reserve
@@ -686,13 +687,14 @@ class RecallPacketCompiler:
                     if cutoff - check_started <= max(0.001, recheck_seconds):
                         draft.gaps.append("deadline_exceeded_release")
                         break
-                    guard = (
-                        candidate_sql_cutoff(tx, lambda: self._clock.monotonic() >= cutoff)
-                        if cold_prefetch
-                        else nullcontext()
-                    )
-                    with guard:
-                        fresh = self._recheck_candidate(tx, draft, candidate, item)
+                    try:
+                        with candidate_sql_cutoff(tx, lambda: self._clock.monotonic() >= cutoff, steps=50_000):
+                            fresh = self._recheck_candidate(tx, draft, candidate, item)
+                    except sqlite3.OperationalError as exc:
+                        if not candidate_sql_interrupted(exc):
+                            raise
+                        draft.gaps.append("deadline_exceeded_release")
+                        break
                     recheck_seconds = self._clock.monotonic() - check_started
                     if cold_prefetch and self._clock.monotonic() >= cutoff:
                         draft.gaps.append("deadline_exceeded_release")
@@ -724,7 +726,10 @@ class RecallPacketCompiler:
         if draft.memory_epoch is None or self._remaining_ms(context) == 0:
             return draft.discard(verified, "deadline_exceeded_release_fence")
         try:
-            with self._read(storage, context) as tx:
+            with (
+                self._read(storage, context) as tx,
+                candidate_sql_cutoff(tx, lambda: self._remaining_ms(context) == 0, steps=50_000),
+            ):
                 retracted = self._retracted(tx, context)
                 if draft.note_epoch(self.storage_reader.epoch(tx), "epoch_changed_release_fence", retracted=retracted):
                     return draft.discard(verified)
@@ -743,7 +748,12 @@ class RecallPacketCompiler:
                 if draft.note_epoch(self.storage_reader.epoch(tx), "epoch_changed_release_fence", retracted=retracted):
                     return draft.discard(verified)
         except Exception as exc:  # noqa: BLE001 - an unavailable release fence must withhold the packet.
-            return draft.discard(verified, _sqlite_gap(exc))
+            gap = (
+                "deadline_exceeded_release_fence"
+                if isinstance(exc, sqlite3.OperationalError) and candidate_sql_interrupted(exc)
+                else _sqlite_gap(exc)
+            )
+            return draft.discard(verified, gap)
         return (
             draft.discard(verified, "deadline_exceeded_release_fence") if self._remaining_ms(context) == 0 else verified
         )
@@ -752,9 +762,10 @@ class RecallPacketCompiler:
 
     @staticmethod
     def _ordered(context: SearchContext, verified: list[Pair], limits: SearchLimits) -> list[Pair]:
-        verified = event_admission_order(verified, limits)
-        verified = prioritize_resume_evidence(context, verified)
-        verified = prioritize_current_claims(context, verified)
+        if context.mode != "overview":
+            verified = event_admission_order(verified, limits)
+            verified = prioritize_resume_evidence(context, verified)
+            verified = prioritize_current_claims(context, verified)
         # Ambient preferences/task state and unexpanded directory clues cannot displace full answer evidence.
         verified.sort(
             key=lambda pair: (
@@ -786,7 +797,11 @@ class RecallPacketCompiler:
     def _select(self, base: _Draft, verified: list[Pair], limits: SearchLimits) -> tuple[_Draft, bool]:
         """Prefer originals only when their complete fitted packet preserves the ordinary answer."""
         ordinary = self._pack(base, verified, limits)
-        if has_conversation_summaries(verified) and self._remaining_ms(base.context) > 0:
+        if (
+            base.context.mode != "overview"
+            and has_conversation_summaries(verified)
+            and self._remaining_ms(base.context) > 0
+        ):
             originals_first = prioritize_summary_originals(verified)
             originals_first.sort(key=lambda pair: (is_background(pair[1]), rerank_fallback(pair[0])))
             trial = self._deduplicate(base, verified, limits, self._pack(base, originals_first, limits))
@@ -860,6 +875,8 @@ class RecallPacketCompiler:
         for _candidate, obj in verified:
             expandable = f"expandable:{obj.ref}@{obj.revision}"
             if len(draft.items) >= limits.max_items:
+                if draft.context.mode == "overview":
+                    break
                 reject(obj, "budget_item_cap")
                 continue
             if not fits_packet_schema(obj):

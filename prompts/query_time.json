@@ -262,8 +262,40 @@
         "pattern": "(?:本|这个)月|(?<![a-z])this\\s+month(?![a-z])",
         "flags": 34
       }
+    ],
+    [
+      "this_year",
+      {
+        "pattern": "(?:今年|本年度?)|(?<![a-z])this\\s+year(?![a-z])",
+        "flags": 34
+      }
+    ],
+    [
+      "last_year",
+      {
+        "pattern": "去年|(?<![a-z])last\\s+year(?![a-z])",
+        "flags": 34
+      }
+    ],
+    [
+      "past_year",
+      {
+        "pattern": "(?:这一年(?![级代龄份])|过去一年|(?<![附临接靠最贴拉亲远])近一年|最近一年)|(?<![a-z])(?:over\\s+the\\s+)?(?:past\\s+year|(?:past|last)\\s+12\\s+months)(?![a-z])",
+        "flags": 34
+      }
+    ],
+    [
+      "half_year",
+      {
+        "pattern": "(?:最近|过去|(?<![附临接靠最贴拉亲远])近)半年|(?<![a-z])(?:past|last)\\s+(?:half\\s+year|6\\s+months)(?![a-z])",
+        "flags": 34
+      }
     ]
   ],
+  "_YEAR_ALONE": {
+    "pattern": "(?<![\\d.])(?P<year>(?:19|20)\\d{2})\\s*年(?!\\s*\\d)|(?<![a-z])(?:in|during)\\s+(?P<en_year>20\\d{2})(?![\\d:a-z]|[-/.]\\d|\\s*(?:%|ms\\b|sec(?:ond)?s?\\b|s\\b|bytes?\\b|kb\\b|mb\\b|gb\\b|tb\\b|tokens?\\b|words?\\b|chars?\\b|lines?\\b|px\\b|pixels?\\b|steps?\\b|items?\\b|records?\\b|rows?\\b|files?\\b|days?\\b|hours?\\b|minutes?\\b|percent\\b|x\\s*\\d))",
+    "flags": 34
+  },
   "_CONTEXTUAL_OCCASION": {
     "pattern": "(?:[这那前上下](?:一)?|本)次|(?<![a-z])(?:last|previous|prior|this|next|following)\\s+(?:time|occasion)(?![a-z])",
     "flags": 34

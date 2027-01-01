@@ -6,6 +6,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from scope_recall.adapters.clients.config import load_shared_client
@@ -791,3 +792,339 @@ def test_explicit_replay_continues_after_a_bounded_capture_page(store, tmp_path,
     assert len(calls) > 1
     with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
         assert db.execute("SELECT count(*) FROM source_events WHERE entry_id='claude-code'").fetchone()[0] == 4
+
+
+def _codex_turn_user_row(
+    text: str,
+    turn: str,
+    *,
+    message_id: str = "m1",
+    sequence: int = 1,
+    order: int = 7,
+    mcp_attribution: object = "DEFAULT_NONE",
+    complete: bool = True,
+    client_authored: bool = False,
+) -> dict:
+    meta: dict = dict(
+        history_sequence=sequence,
+        sampled_through_sequence=max(0, sequence - 1),
+        user_input_order=order,
+        client_authored=client_authored,
+        retained_source=dict(
+            complete=complete,
+            revision="r-" + message_id,
+            id=dict(message_id=message_id, turn_id=turn, role="user"),
+        ),
+    )
+    if mcp_attribution == "DEFAULT_NONE":
+        meta["mcp_attribution"] = dict(status="none")
+    elif mcp_attribution is not None:
+        meta["mcp_attribution"] = mcp_attribution
+    return dict(
+        timestamp="2026-06-01T00:00:00+00:00",
+        type="response_item",
+        payload=dict(
+            type="message",
+            role="user",
+            id=message_id,
+            content=[dict(type="input_text", text=text)],
+            internal_chat_message_metadata_passthrough=dict(
+                turn_id=turn,
+                content_item_kinds=["user.text"],
+                content_item_metadata=[dict(provenance=dict(type="user"))],
+            ),
+        ),
+        metadata=meta,
+    )
+
+
+@pytest.mark.parametrize("kind", ["full", "missing_mcp_attr", "complete_mcp_attr", "incomplete_retained", "large"])
+@pytest.mark.parametrize("first", ["hook", "replay"])
+def test_codex_replay_and_prompt_hook_idempotent_across_order_and_large_rollout(tmp_path, monkeypatch, kind, first):
+    """Capture idempotency holds regardless of hook/replay order, missing attribution, old timestamps or >READ_BYTES."""
+    from scope_recall.adapters.clients import transcript
+    from scope_recall.maintenance import shared
+
+    root, home = tmp_path / "store", tmp_path / "home"
+    shared.init_shared(root=root, agent_id="test")
+    shared.attach(
+        root=root,
+        instance_root=home,
+        host="codex",
+        entry_id="codex",
+        display_name="Test",
+        now="2026-01-01T00:00:00Z",
+    )
+    cfg = load_shared_client(home, "codex")
+    path = home / "sessions/2026/10/01/rollout-test.jsonl"
+    path.parent.mkdir(parents=True)
+    text, turn, session = "TEST blue valve", "test-turn", "test-session"
+    mcp_attr: object = "DEFAULT_NONE"
+    complete = True
+    if kind == "missing_mcp_attr":
+        mcp_attr = None
+    elif kind == "complete_mcp_attr":
+        mcp_attr = dict(status="complete", sources=[dict(server_name="demo", tool_name="t")])
+    elif kind == "incomplete_retained":
+        mcp_attr = None
+        complete = False
+    row = _codex_turn_user_row(text, turn, mcp_attribution=mcp_attr, complete=complete)
+    meta_row = dict(type="session_meta", payload=dict(id=session, cwd=str(tmp_path), source="cli"))
+    with path.open("w", encoding="utf-8") as handle:
+        print(json.dumps(meta_row), file=handle)
+        if kind == "large":
+            monkeypatch.setattr(transcript, "READ_BYTES", 8192)
+            for _ in range(10):
+                print(json.dumps(dict(type="ignored", payload="x" * 2048)), file=handle)
+        print(json.dumps(row), file=handle)
+    monkeypatch.setattr(CodexHookHandler, "launch_worker", lambda self, *a, **k: None)
+
+    def replay():
+        for _ in range(5):
+            reconcile_store(cfg.to_binding(), seconds=5)
+
+    def prompt():
+        with closing(CodexHookHandler(cfg)) as hook:
+            hook.handle_payload(
+                dict(
+                    hook_event_name="UserPromptSubmit",
+                    session_id=session,
+                    turn_id=turn,
+                    prompt=text,
+                    cwd=str(tmp_path),
+                    transcript_path=str(path),
+                )
+            )
+            hook.finish_prompt_capture()
+
+    for step in [prompt, replay] if first == "hook" else [replay, prompt]:
+        step()
+    replay()
+    with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
+        counts = db.execute(
+            "SELECT count(*), count(DISTINCT source_event_key) FROM source_events WHERE role='user' AND content=?",
+            (text,),
+        ).fetchone()
+    assert counts == (1, 1)
+
+
+def test_codex_large_rollout_preserves_identical_opener_and_steer_and_deleted_opener_suppression(tmp_path, monkeypatch):
+    """Bounded pages preserve identical opener + steer in one turn and never resurrect a deleted opener."""
+    from scope_recall.adapters.clients import transcript
+    from scope_recall.adapters.clients.identity import resolve_runtime_audience, trusted_context
+    from scope_recall.core import CoreConfig, MemoryCore
+    from scope_recall.core.management import MemoryManagement
+    from scope_recall.core.restore import InstallationMaintenance
+    from scope_recall.maintenance import shared
+
+    root, home = tmp_path / "store", tmp_path / "home"
+    shared.init_shared(root=root, agent_id="test")
+    shared.attach(
+        root=root,
+        instance_root=home,
+        host="codex",
+        entry_id="codex",
+        display_name="Test",
+        now="2026-01-01T00:00:00Z",
+    )
+    cfg = load_shared_client(home, "codex")
+    path = home / "sessions/2026/10/01/rollout-steer.jsonl"
+    path.parent.mkdir(parents=True)
+    text, turn, session = "TEST repeat identical", "turn-dup", "sess-dup"
+    monkeypatch.setattr(transcript, "READ_BYTES", 8192)
+    meta_row = dict(type="session_meta", payload=dict(id=session, cwd=str(tmp_path), source="cli"))
+    opener_row = _codex_turn_user_row(text, turn, message_id="m1", sequence=1, order=7, mcp_attribution=None)
+    steer_row = _codex_turn_user_row(text, turn, message_id="m2", sequence=2, order=8, mcp_attribution=None)
+    with path.open("w", encoding="utf-8") as handle:
+        print(json.dumps(meta_row), file=handle)
+        print(json.dumps(opener_row), file=handle)
+        for _ in range(10):
+            print(json.dumps(dict(type="ignored", payload="x" * 2048)), file=handle)
+        print(json.dumps(steer_row), file=handle)
+    monkeypatch.setattr(CodexHookHandler, "launch_worker", lambda self, *a, **k: None)
+    for _ in range(6):
+        reconcile_store(cfg.to_binding(), seconds=5)
+    with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT event_id, source_event_key FROM source_events WHERE role='user' AND content=? ORDER BY rowid",
+            (text,),
+        ).fetchall()
+    assert len(rows) == 2
+    assert any(":user:turn-dup@1" in key for _ref, key in rows)
+    assert any(":record:m2@1" in key for _ref, key in rows)
+    # Delete the opener, drop the cursor, and replay from byte 0: opener stays suppressed, steer stays visible.
+    opener_ref = next(ref for ref, key in rows if ":user:turn-dup@1" in key)
+    steer_ref = next(ref for ref, key in rows if ":record:m2@1" in key)
+    core = MemoryCore(CoreConfig(cfg.to_binding()))
+    ctx = trusted_context(cfg, resolve_runtime_audience(cfg, str(home)), session_id=session)
+    owner = MemoryManagement(core, InstallationMaintenance(ctx))
+    owner.apply(owner.preview([opener_ref]))
+    assert [item["ref"] for item in owner.list()["items"]] == [steer_ref]
+    transcript.Cursor(home, session, path).path.unlink(missing_ok=True)
+    for _ in range(6):
+        reconcile_store(cfg.to_binding(), seconds=5)
+    assert [item["ref"] for item in owner.list()["items"]] == [steer_ref]
+    with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
+        total = db.execute("SELECT count(*) FROM source_events WHERE role='user'").fetchone()[0]
+    assert total == 2
+
+
+def test_codex_incomplete_first_boundary_across_pages_prevents_steer_claiming_turn_key(tmp_path, monkeypatch):
+    """An incomplete opener on page 1 stops a valid steer on page 2 from claiming user:<turn_id>."""
+    from scope_recall.adapters.clients import transcript
+    from scope_recall.maintenance import shared
+
+    root, home = tmp_path / "store", tmp_path / "home"
+    shared.init_shared(root=root, agent_id="test")
+    shared.attach(
+        root=root,
+        instance_root=home,
+        host="codex",
+        entry_id="codex",
+        display_name="Test",
+        now="2026-01-01T00:00:00Z",
+    )
+    cfg = load_shared_client(home, "codex")
+    path = home / "sessions/2026/10/01/rollout-incomplete.jsonl"
+    path.parent.mkdir(parents=True)
+    turn, session = "turn-inc", "sess-inc"
+    monkeypatch.setattr(transcript, "READ_BYTES", 8192)
+    meta_row = dict(type="session_meta", payload=dict(id=session, cwd=str(tmp_path), source="cli"))
+    bad_first = _codex_turn_user_row(
+        "TEST client authored", turn, message_id="m1", sequence=1, order=0, client_authored=True
+    )
+    steer = _codex_turn_user_row("TEST real steer", turn, message_id="m2", sequence=2, order=1, mcp_attribution=None)
+    with path.open("w", encoding="utf-8") as handle:
+        print(json.dumps(meta_row), file=handle)
+        print(json.dumps(bad_first), file=handle)
+        for _ in range(10):
+            print(json.dumps(dict(type="ignored", payload="x" * 2048)), file=handle)
+        print(json.dumps(steer), file=handle)
+    monkeypatch.setattr(CodexHookHandler, "launch_worker", lambda self, *a, **k: None)
+    for _ in range(6):
+        reconcile_store(cfg.to_binding(), seconds=5)
+    with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT source_event_key FROM source_events WHERE role='user' AND content='TEST real steer'"
+        ).fetchall()
+    keys = [row[0] for row in rows]
+    assert len(keys) == 1 and ":record:m2@1" in keys[0]
+
+
+def test_codex_separate_home_sessions_root_reconciles_and_replay_sessions_dedups_large_rollout(
+    tmp_path, monkeypatch, capsys
+):
+    """Declared --sessions-root enables ledger replay and replay-sessions dedups >READ_BYTES Codex openers."""
+    from scope_recall.adapters.clients import transcript
+    from scope_recall.maintenance import shared
+    from scope_recall.maintenance.cli import main
+
+    root, home, host_home = tmp_path / "store", tmp_path / "entry", tmp_path / "host"
+    sessions = host_home / "sessions"
+    shared.init_shared(root=root, agent_id="test")
+    assert (
+        shared.main(
+            [
+                "attach",
+                "--host",
+                "codex",
+                "--instance-root",
+                str(home),
+                "--root",
+                str(root),
+                "--entry",
+                "codex",
+                "--display-name",
+                "Test",
+                "--sessions-root",
+                str(sessions),
+            ]
+        )
+        == 0
+    )
+    attached_out = json.loads(capsys.readouterr().out)
+    assert attached_out["sessions_root"] == str(sessions.resolve())
+    cfg = load_shared_client(home, "codex")
+    path = sessions / "2026/10/01/rollout-sep.jsonl"
+    path.parent.mkdir(parents=True)
+    text, turn, session = "TEST separate root opener", "turn-sep", "sess-sep"
+    monkeypatch.setattr(transcript, "READ_BYTES", 8192)
+    meta_row = dict(type="session_meta", payload=dict(id=session, cwd=str(tmp_path), source="cli"))
+    opener_row = _codex_turn_user_row(text, turn, message_id="m1", sequence=1, order=0, mcp_attribution=None)
+    opener_row["timestamp"] = (datetime.now(UTC) + timedelta(seconds=5)).isoformat()
+    with path.open("w", encoding="utf-8") as handle:
+        print(json.dumps(meta_row), file=handle)
+        for _ in range(10):
+            print(json.dumps(dict(type="ignored", payload="x" * 2048)), file=handle)
+        print(json.dumps(opener_row), file=handle)
+    monkeypatch.setattr(CodexHookHandler, "launch_worker", lambda self, *a, **k: None)
+    for _ in range(6):
+        reconcile_store(cfg.to_binding(), seconds=5)
+    with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT source_event_key FROM source_events WHERE role='user' AND content=?", (text,)
+        ).fetchall()
+    keys = [row[0] for row in rows]
+    assert len(keys) == 1 and ":user:turn-sep@1" in keys[0]
+    # replay-sessions preview on the same large rollout sees it as duplicate, not new.
+    args = [
+        "replay-sessions",
+        "--host",
+        "codex",
+        "--instance-root",
+        str(home),
+        "--records",
+        str(sessions),
+        "--since",
+        "2026-01-01T00:00:00Z",
+        "--json",
+    ]
+    assert main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["events"] == 0 and preview["rejected"].get("duplicate") == 1
+
+
+def test_codex_legacy_cursor_without_openers_tracked_and_oversize_opener_preserve_steer(tmp_path, monkeypatch):
+    """Legacy pre-upgrade cursors rebuild openers from byte 0, and oversize (>line cap) openers block steer theft."""
+    from scope_recall.adapters.clients import transcript
+    from scope_recall.maintenance import shared
+
+    root, home = tmp_path / "store", tmp_path / "home"
+    shared.init_shared(root=root, agent_id="test")
+    shared.attach(
+        root=root,
+        instance_root=home,
+        host="codex",
+        entry_id="codex",
+        display_name="Test",
+        now="2026-01-01T00:00:00Z",
+    )
+    cfg = load_shared_client(home, "codex")
+    path = home / "sessions/2026/10/01/rollout-oversize.jsonl"
+    path.parent.mkdir(parents=True)
+    turn, session = "turn-oversize", "sess-oversize"
+    meta_row = dict(type="session_meta", payload=dict(id=session, cwd=str(tmp_path), source="cli"))
+    big_opener = _codex_turn_user_row("TEST " + ("a" * 2048), turn, message_id="m1", sequence=1, order=0)
+    steer = _codex_turn_user_row(
+        "TEST follow-up steer", turn, message_id="m2", sequence=2, order=1, mcp_attribution=None
+    )
+    line_meta = (json.dumps(meta_row) + "\n").encode("utf-8")
+    line_big = (json.dumps(big_opener) + "\n").encode("utf-8")
+    line_steer = (json.dumps(steer) + "\n").encode("utf-8")
+    path.write_bytes(line_meta + line_big + line_steer)
+
+    # 1. Pre-upgrade legacy cursor (offset > 0, no openers_tracked flag) resets cleanly to 0 on snapshot.
+    cursor = transcript.Cursor(home, session, path)
+    cursor.save(len(line_meta) + len(line_big), directory=str(tmp_path))
+    assert cursor.snapshot(require_openers_tracked=True)[0] == 0
+
+    # 2. Oversize first user line (> _MAX_JSONL_LINE_BYTES) still records incomplete opener placeholder,
+    #    so the later steer stays record:m2 and never steals user:<turn>.
+    monkeypatch.setattr(transcript, "_MAX_JSONL_LINE_BYTES", 1024)
+    monkeypatch.setattr(CodexHookHandler, "launch_worker", lambda self, *a, **k: None)
+    reconcile_store(cfg.to_binding(), seconds=5)
+    with closing(sqlite3.connect(root / "memory.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT source_event_key FROM source_events WHERE role='user' AND content='TEST follow-up steer'"
+        ).fetchall()
+    assert len(rows) == 1 and ":record:m2@1" in rows[0][0]

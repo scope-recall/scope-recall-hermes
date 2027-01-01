@@ -302,7 +302,12 @@ def decide_observation(tx, clock, key, decision, selection):
         expected_revision=revision,
         recorded_at=clock.utc_now(),
     )
-    tx._check(write=True).execute(
+    from . import lineage
+
+    conn = tx._check(write=True)
+    for member in json.loads(row["manifest_json"]):
+        lineage.link(conn, "claim", ref, saved.revision, member["ref"], member["revision"], relation="derived_from")
+    conn.execute(
         "INSERT INTO observations VALUES(?,?,?,?,1)", (ref, saved.revision, row["manifest_json"], row["signature"])
     )
     return dict(heads={ref: saved.revision}, before_heads={ref: revision})

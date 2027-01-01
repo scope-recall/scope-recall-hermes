@@ -63,6 +63,19 @@ class BackupPrivacy:
         """Release the staged database connection before hashing and archiving it."""
         self.connection.close()
 
+    def latest_delete_epoch(self, scope_id: str, project_id: str | None, branch_id: str | None) -> int:
+        """Latest committed delete epoch in the backup snapshot for this partition."""
+        try:
+            row = self.connection.execute(
+                "SELECT coalesce(max(memory_epoch), 0) FROM deletion_operations "
+                "WHERE mode='delete' AND project_id IS ? AND branch_id IS ? "
+                "AND EXISTS(SELECT 1 FROM json_each(scope_ids_json) WHERE value=?)",
+                (project_id, branch_id, scope_id),
+            ).fetchone()
+        except sqlite3.Error:
+            return 0
+        return int(row[0]) if row is not None else 0
+
     def permits(
         self, session, project, events, *, project_identity: str = "local", project_unverified: bool = False
     ) -> bool:
@@ -336,31 +349,42 @@ def _stage_capture_staging(
     checked = safe_path(root, must_exist=True)
     if not checked.is_dir():
         return
-    for item in real_files(checked):
-        if item.suffix != ".json":
-            continue
-        try:
-            raw = item.read_bytes()
-            envelope = json.loads(raw)
-            if (
-                not isinstance(envelope, dict)
-                or type(envelope.get("scope_id")) is not str
-                or not isinstance(envelope.get("body"), dict)
-            ):
+    with advisory_file_lock(checked / "staging.lock", timeout_seconds=2.0):
+        for item in real_files(checked):
+            if item.suffix != ".json":
                 continue
-            body = envelope["body"]
-            if privacy is not None and not privacy.permits_kept(body):
+            try:
+                raw = item.read_bytes()
+                envelope = json.loads(raw)
+                if (
+                    not isinstance(envelope, dict)
+                    or type(envelope.get("scope_id")) is not str
+                    or not isinstance(envelope.get("body"), dict)
+                ):
+                    continue
+                body = envelope["body"]
+                if privacy is not None:
+                    checked_epoch = envelope.get("checked_memory_epoch", envelope.get("staged_memory_epoch"))
+                    context = body.get("context") if isinstance(body.get("context"), dict) else {}
+                    if type(checked_epoch) is int and checked_epoch < privacy.latest_delete_epoch(
+                        envelope["scope_id"], context.get("project_id"), context.get("branch_id")
+                    ):
+                        continue
+                    if not privacy.permits_kept(body):
+                        continue
+                cleaned_body = sanitize_source_capture_value(body)
+            except (OSError, ValueError, TypeError, RecursionError):
                 continue
-            cleaned_body = sanitize_source_capture_value(body)
-        except (OSError, ValueError, TypeError, RecursionError):
-            continue
-        relative = f"{CAPTURE_STAGING_DIRECTORY}/{item.relative_to(checked).as_posix()}"
-        payload = (
-            raw
-            if cleaned_body == body
-            else canonical({"scope_id": envelope["scope_id"], "body": cleaned_body}).encode("utf-8")
-        )
-        _write_staged_resource(stage_dir, files, resources, role="capture_staging", relative=relative, payload=payload)
+            relative = f"{CAPTURE_STAGING_DIRECTORY}/{item.relative_to(checked).as_posix()}"
+            if cleaned_body == body:
+                payload = raw
+            else:
+                updated = dict(envelope)
+                updated["body"] = cleaned_body
+                payload = canonical(updated).encode("utf-8")
+            _write_staged_resource(
+                stage_dir, files, resources, role="capture_staging", relative=relative, payload=payload
+            )
 
 
 def _stage_budget(

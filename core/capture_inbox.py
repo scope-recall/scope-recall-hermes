@@ -117,7 +117,17 @@ def _prepared_ingress(value, context):
     return value
 
 
-def enqueue(storage, clock, context, value, *, scope_id, host_scope, remaining_seconds=1.0):
+def enqueue(
+    storage,
+    clock,
+    context,
+    value,
+    *,
+    scope_id,
+    host_scope,
+    remaining_seconds=1.0,
+    staged_memory_epoch: int | None = None,
+):
     """Report an unavailable inbox write without claiming that a capture is durable."""
     try:
         return _enqueue(
@@ -128,6 +138,7 @@ def enqueue(storage, clock, context, value, *, scope_id, host_scope, remaining_s
             scope_id=scope_id,
             host_scope=host_scope,
             remaining_seconds=remaining_seconds,
+            staged_memory_epoch=staged_memory_epoch,
         )
     except _TRANSIENT as exc:
         raise ContractError("STORAGE_UNAVAILABLE", "ingress_write") from exc
@@ -199,13 +210,39 @@ def _set_error(conn, token, code) -> None:
         _trim_terminal(conn)
 
 
-def _enqueue(storage, clock, context, value, *, scope_id, host_scope, remaining_seconds):
+def _latest_delete_epoch(conn, scope_id: str, project_id: str | None, branch_id: str | None) -> int:
+    """Return the latest committed delete epoch affecting ``(scope_id, project_id, branch_id)``."""
+    row = conn.execute(
+        "SELECT coalesce(max(memory_epoch), 0) FROM deletion_operations "
+        "WHERE mode='delete' AND project_id IS ? AND branch_id IS ? "
+        "AND EXISTS(SELECT 1 FROM json_each(scope_ids_json) WHERE value=?)",
+        (project_id, branch_id, scope_id),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def _enqueue(
+    storage,
+    clock,
+    context,
+    value,
+    *,
+    scope_id,
+    host_scope,
+    remaining_seconds,
+    staged_memory_epoch: int | None = None,
+):
     prepared = _prepared_ingress(value, context)
     if prepared.rejection:
         return None, prepared
     token, body = _envelope(storage, context, prepared, scope_id, host_scope)
     with storage.write(context, remaining_seconds=remaining_seconds) as tx:
         conn = tx._check(write=True)
+        if (
+            staged_memory_epoch is not None
+            and _latest_delete_epoch(conn, scope_id, context.project_id, context.branch_id) > staged_memory_epoch
+        ):
+            return None, prepared
         reason = capture_refusal(tx, context, after_version=prepared.entry_version)
         if reason is not None:
             return None, replace(prepared, gaps=(*prepared.gaps, reason), rejection="ENTRY_STATE")
@@ -333,7 +370,16 @@ def _stage(storage, context, value, *, scope_id, host_scope, error):
             return _refused(prepared)
         _check_staged_source(tx, prepared, scope_id)
         body["entry_state_version"] = state_for(tx, context)[1]
-    if capture_staging.keep(storage.binding.data_directory, storage.path, scope_id, token, body):
+        epoch_row = tx._check().execute("SELECT memory_epoch FROM instance_meta WHERE singleton=1").fetchone()
+        staged_epoch = int(epoch_row[0]) if epoch_row is not None else 0
+    if capture_staging.keep(
+        storage.binding.data_directory,
+        storage.path,
+        scope_id,
+        token,
+        body,
+        staged_memory_epoch=staged_epoch,
+    ):
         queued = _waiting(prepared, error.code)
         return replace(queued, gaps=(*queued.gaps, "capture_stage:writer_busy", _storage_wait_reason(error)))
     return None
@@ -946,12 +992,15 @@ def _promote_staged(storage, clock, context, authorize, limit, deadline):
     for path in paths[:limit]:
         if not fits(deadline, 0):
             return
+        lock_wait = min(1.0, max(0.0, deadline - time.monotonic()))
         try:
-            staged = capture_staging.read(path)
+            staged = capture_staging.read_locked(storage.binding.data_directory, path, timeout_seconds=lock_wait)
             if len(staged) > capture_staging.MAX_BYTES:
                 raise ContractError("INPUT_INVALID", "staged_ingress_budget")
             row = json.loads(staged)
             scope_id, body = row["scope_id"], row["body"]
+            checked = row.get("checked_memory_epoch", row.get("staged_memory_epoch"))
+            staged_epoch = checked if type(checked) is int else None
             bound = _validated_envelope(context, scope_id, body, authorize)
             if bound is not None:
                 original, prepared = bound
@@ -963,6 +1012,7 @@ def _promote_staged(storage, clock, context, authorize, limit, deadline):
                     scope_id=scope_id,
                     host_scope=body["host_scope"],
                     remaining_seconds=deadline - time.monotonic(),
+                    staged_memory_epoch=staged_epoch,
                 )
         except ContractError as exc:
             if exc.code in _STAGE_RETRY:
@@ -974,7 +1024,17 @@ def _promote_staged(storage, clock, context, authorize, limit, deadline):
             pass
         except FileNotFoundError:
             continue
-        path.unlink(missing_ok=True)
+        except TimeoutError:
+            return
+        except OSError:
+            continue
+        try:
+            unlink_wait = min(1.0, max(0.0, deadline - time.monotonic()))
+            capture_staging.unlink_locked(storage.binding.data_directory, path, timeout_seconds=unlink_wait)
+        except TimeoutError:
+            return
+        except OSError:
+            continue
 
 
 def replay_inbox(storage, clock, context, *, authorize, admission_policy=None, limit=8, remaining_seconds=1.0):

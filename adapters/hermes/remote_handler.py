@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -13,9 +14,11 @@ from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from scope_recall.contracts import ContractError
 from scope_recall.core import CoreConfig, MemoryCore, private
 from scope_recall.core.retrieval import MAX_CURRENT_SOURCE_REFS
+from scope_recall.core.truth_connection import TruthDatabaseConnectionError
+from scope_recall.core.writer_lease import TruthWriterBusyError
 from starlette.concurrency import run_in_threadpool
 
-from ..clients.config import load_server_entry
+from ..clients.config import CodexConfigError, load_server_entry
 from ..clients.hermes_queue import encode
 from .identity import (
     HermesIdentityError,
@@ -159,7 +162,10 @@ def bound_adapter(home: Path, payload: dict, *, replay: bool = True):
             _source_fence(adapter, payload)
         yield adapter
     finally:
-        adapter.shutdown()
+        try:
+            adapter.shutdown()
+        finally:
+            core.recall_diagnostics.close()
 
 
 def _unprincipaled_error(exc: BaseException) -> bool:
@@ -228,27 +234,30 @@ def check_private(home: Path, body: dict) -> dict:
     if identity is None or not identity.runtime_audience.allowed_scope_ids:
         return _refusal()
     core = MemoryCore(CoreConfig(identity.binding))
-    original = identity
-    decisions = []
-    for event in payload.get("events", []):
-        if event["method"] == "on_session_switch":
-            values = event["values"]
-            try:
-                identity = switch_hermes_identity(identity, values["new_session_id"], **facts(values, binding=True))
-            except (SessionUnbound, LocalSurfaceUnapproved, HermesIdentityError) as exc:
-                if _unprincipaled_error(exc):
-                    return _refusal()
-                raise
-        if not identity.runtime_audience.allowed_scope_ids:
-            return _refusal()
-        context = identity.trusted_context(session_id=event["values"].get("session_id") or identity.session_id)
-        decisions.append(core.private_check(context, [event["at"]])["decisions"][0])
-    histories = payload.get("history_times", {})
-    if not isinstance(histories, dict) or any(not isinstance(times, list) for times in histories.values()):
-        raise HermesRemoteError("invalid history times")
-    history_decisions = {key: _decisions(core, original, times)[0] for key, times in histories.items()}
-    latest = core.private_check(identity.trusted_context(), [])
-    return {**latest, "decisions": decisions, "history_decisions": history_decisions}
+    try:
+        original = identity
+        decisions = []
+        for event in payload.get("events", []):
+            if event["method"] == "on_session_switch":
+                values = event["values"]
+                try:
+                    identity = switch_hermes_identity(identity, values["new_session_id"], **facts(values, binding=True))
+                except (SessionUnbound, LocalSurfaceUnapproved, HermesIdentityError) as exc:
+                    if _unprincipaled_error(exc):
+                        return _refusal()
+                    raise
+            if not identity.runtime_audience.allowed_scope_ids:
+                return _refusal()
+            context = identity.trusted_context(session_id=event["values"].get("session_id") or identity.session_id)
+            decisions.append(core.private_check(context, [event["at"]])["decisions"][0])
+        histories = payload.get("history_times", {})
+        if not isinstance(histories, dict) or any(not isinstance(times, list) for times in histories.values()):
+            raise HermesRemoteError("invalid history times")
+        history_decisions = {key: _decisions(core, original, times)[0] for key, times in histories.items()}
+        latest = core.private_check(identity.trusted_context(), [])
+        return {**latest, "decisions": decisions, "history_decisions": history_decisions}
+    finally:
+        core.recall_diagnostics.close()
 
 
 class HermesMCPServer(MCPServer):
@@ -279,8 +288,25 @@ class HermesMCPServer(MCPServer):
         payload = metadata.get(META_KEY) if isinstance(metadata, dict) else None
         try:
             result = await run_in_threadpool(self._read_tool, checked_payload(payload), name, arguments)
-        except (ValueError, HermesIdentityError):
-            result = '{"error":"ACCESS_DENIED"}'
+        except (HermesRemoteError, HermesIdentityError):
+            return CallToolResult(content=[TextContent(type="text", text='{"error":"ACCESS_DENIED"}')], is_error=True)
+        except ContractError as exc:
+            code = (
+                exc.code
+                if exc.code in {"ACCESS_DENIED", "DEADLINE_EXCEEDED", "STORAGE_UNAVAILABLE", "INPUT_INVALID"}
+                else "STORAGE_UNAVAILABLE"
+            )
+            return CallToolResult(content=[TextContent(type="text", text=f'{{"error":"{code}"}}')], is_error=True)
+        except TimeoutError:
+            return CallToolResult(
+                content=[TextContent(type="text", text='{"error":"DEADLINE_EXCEEDED"}')], is_error=True
+            )
+        except (CodexConfigError, sqlite3.Error, TruthDatabaseConnectionError, TruthWriterBusyError, OSError):
+            return CallToolResult(
+                content=[TextContent(type="text", text='{"error":"STORAGE_UNAVAILABLE"}')], is_error=True
+            )
+        except ValueError:
+            return CallToolResult(content=[TextContent(type="text", text='{"error":"ACCESS_DENIED"}')], is_error=True)
         return CallToolResult(content=[TextContent(type="text", text=result)])
 
     def _read_tool(self, payload: dict, name: str, arguments: dict) -> str:

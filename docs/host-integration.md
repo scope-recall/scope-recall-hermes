@@ -24,17 +24,17 @@ unrecognized. No Git process or remote URL grants access. A shared entry continu
 ## Tool inputs
 
 The SDK's internal argument model remains the validation authority. The advertised input schema uses typed JSON Schema
-unions for nullable values and enums for literal values, without changing required fields or defaults. Optional
-`request_id`, `as_of`, `focus_refs`, `target`, `predicate`, `evidence_refs` and `reason` accept omission and null as their
-existing unset meaning. Required arguments still require presence. The required `new_value` accepts any JSON value;
-null withdraws the fact. Required `valid_from` accepts null and preserves it in the mutation request. Integer
-arguments remain strict integers; booleans and numeric strings cannot substitute for them. Extra identity, scope,
-path and session arguments remain forbidden.
+unions for nullable values and enums for literal values, without changing required fields or defaults. Optional `request_id`, `as_of`, `since`, `until`, `focus_refs`, `target`, `predicate`, `evidence_refs` and `reason`
+accept omission and null as their existing unset meaning. Required arguments still require presence. The required
+`new_value` accepts any JSON value; null withdraws the fact. Required `valid_from` accepts null and preserves it in the
+mutation request. Integer arguments remain strict integers; booleans and numeric strings cannot substitute for them.
+Extra identity, scope, path and session arguments remain forbidden.
 
 The `recall` tool description names its usage contexts directly so every host's tool list carries the routing rule
 without relying on an already-loaded skill: questions about earlier user decisions, preferences, standing conventions,
-how something was done (`mode="method"`), whether a fact still holds (`mode="current"` or `"history"`), or where a
-statement came from go to `recall` first, leaving raw transcript search for verbatim wording or when `recall` returns
+how something was done (`mode="method"`), whether a fact still holds (`mode="current"` or `"history"`), broad
+multi-month or yearly retrospectives (`mode="overview"`, optionally bounded by `since`/`until` and/or `as_of`), or where
+a statement came from go to `recall` first, leaving raw transcript search for verbatim wording or when `recall` returns
 `status="no_match"` (`fallback_to_transcript_search_for_verbatim_history` in `unmet_needs`). Host integrations should
 rely on automatic turn recall and semantic tool selection rather than maintaining keyword lists, which break under
 paraphrasing.
@@ -100,10 +100,15 @@ cannot supply it as a tool argument. Without it, reads still answer and report t
 `mcp_session_is_not_codex_conversation_id`, and `propose_memory`, `revise` and `forget` are refused.
 
 Local Codex shared entries also require `PreModelRequest` and an actual `PreToolUse` witness. The MCP call id,
-parent item and sampled history watermark must identify the latest complete retained user occurrence. Its source
-must already exist in SQLite with the same verified person and pinned local account. Thread or turn metadata alone
+parent item and sampled history watermark must identify the latest complete retained user occurrence (`retained_source.complete: true`, `client_authored: false`, `content_item_kinds` of `user.text`, and `provenance: {"type": "user"}`; if a Codex build emits `metadata.mcp_attribution`, it must be `{"status": "none"}`, while Codex 0.178+ rollouts that omit `mcp_attribution` remain supported through those explicit provenance fields). Its source
+must already exist in SQLite with the same verified person and pinned local account. Native request binding reads a
+bounded tail window (up to 16 MiB) of rollouts inside the entry's trusted sessions root (`<home>/sessions`, or an
+operator-declared `--sessions-root` passed to `scope-recall attach --host codex` when the entry home is separate from
+`CODEX_HOME`). Thread or turn metadata alone
 does not authorize writes. Independent installations with unresolved human identities, remote clients, unsupported
-transcripts, and clients without these hooks keep reads and ordinary capture but refuse model mutations.
+transcripts, and clients without these hooks keep reads and ordinary capture but refuse model mutations. Run
+`scope-recall doctor --host codex --instance-root <home>` for non-sensitive local diagnostics of the trusted sessions
+root and any recent binding refusal codes.
 
 An ordinary `propose_memory` call stores the assistant's text as an `assistant_visible` source and links it to the
 verified request. Its receipt acknowledges capture only. Background consolidation uses a separately configured model.

@@ -144,13 +144,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._refuse(400)
             return
         body = self.rfile.read(int(size))
-        if endpoint._stuck():
-            # A recall is past the time its hook gave it, and what holds it may hold the next: hooks go on at once
-            # until it ends.  Counted 2 s later, a hung server would answer, name itself again, and make the next
-            # prompt wait on it.
-            self._refuse(503)
-            return
         if self.path == "/hello":
+            if endpoint._globally_stuck():
+                self._refuse(503)
+                return
             self._answer(b"{}", endpoint.token, "hello", nonce)
             return
         if self.path != "/recall" or not _proven(
@@ -160,8 +157,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             request = _request(body)
+            raw_home = str(request.get("home") or "")
+            norm_home = os.path.normcase(os.path.abspath(raw_home)) if raw_home else ""
+            route_key = (norm_home, str(request.get("host") or ""))
         except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
             self._refuse(400)
+            return
+        if endpoint._stuck(route_key):
+            # Isolate overrun recalls to their own entry route unless all server slots are stuck.
+            self._refuse(503)
             return
         if not endpoint.slots.acquire(blocking=False):
             self._refuse(503)
@@ -169,7 +173,7 @@ class _Handler(BaseHTTPRequestHandler):
         received = time.monotonic()
         close = None
         with endpoint.lock:
-            endpoint.inflight[id(self)] = received + request["remaining"]
+            endpoint.inflight[id(self)] = (route_key, received + request["remaining"])
         try:
             try:
                 answer_body, close = endpoint.recall(request, received=received)
@@ -270,7 +274,7 @@ class _Handler(BaseHTTPRequestHandler):
         if nonce is not None and not _proven(proof, endpoint.token, "rerank", nonce, hashlib.sha256(body).hexdigest()):
             self._json_response(401, {"error": "unauthorized"})
             return
-        if endpoint._stuck():
+        if endpoint._globally_stuck():
             self._json_response(503, {"error": "resident_busy"})
             return
         try:
@@ -416,9 +420,11 @@ class KeptRecaller:
         self._build = build
         self._stamp = stamp
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._handler: Any = None
         self._made_with: object = None
         self._closed = False
+        self._close_waiters = 0
         self._warming: threading.Event | None = None
         #: When a recall or a warming last searched the handler's vector store (``_keep_warm``).
         self._used = time.monotonic()
@@ -427,6 +433,57 @@ class KeptRecaller:
         #: A keep-warm search holds the handler: ``close`` does not wait for it, and it closes the handler itself.
         self._searching = False
 
+    def _warm_once(self, seconds: float, done: threading.Event) -> None:
+        """Build and warm one handler under ``_lock``, then publish or discard it atomically."""
+        discarded = None
+        locked = False
+        try:
+            self._lock.acquire()
+            locked = True
+            try:
+                with self._state_lock:
+                    if self._closed or self._handler is not None:
+                        return
+                # The stamp before the build, as a recall takes it: a change during the build is then a change.
+                stamp = self._stamp()
+                handler = self._build()
+                try:
+                    handler.warm_vectors(seconds)
+                except Exception:  # noqa: BLE001 - the first recall opens what is not open
+                    pass
+                # Warm the query embedding worker and connection before serving prompt recalls; warming the
+                # vector store alone leaves their startup inside the first recall's budget.
+                warm_embedding = getattr(handler, "warm_embedding", None)
+                if callable(warm_embedding):
+                    try:
+                        warm_embedding(min(seconds, EMBEDDING_WARM_SECONDS))
+                    except Exception:  # noqa: BLE001 - a provider down now is the first recall's to report
+                        pass
+                with self._state_lock:
+                    if self._closed or not getattr(handler, "runtime_ready", False):
+                        discarded = handler
+                    else:
+                        self._handler, self._made_with = handler, stamp
+            except Exception:  # noqa: BLE001 - a handler that cannot be made now is made by the first recall
+                pass
+            finally:
+                with self._state_lock:
+                    try:
+                        self._used = time.monotonic()
+                        done.set()
+                        if self._closed and self._close_waiters == 0 and self._handler is not None:
+                            # A close during warming did not wait for it (``close``): the handler is closed here.
+                            discarded = self._handler
+                            self._handler = None
+                    finally:
+                        if locked:
+                            locked = False
+                            self._lock.release()
+        finally:
+            done.set()
+            if discarded is not None:
+                _close_later(discarded)
+
     def warm(self, seconds: float = WARM_SECONDS) -> None:
         """Make the handler and warm its vector store in the background, when the server starts, then keep it warm
         (``_keep_warm``) until the recaller is closed.
@@ -434,48 +491,24 @@ class KeptRecaller:
         Runtime attachment, companion opening and mapped page reads share this background window. A recall that
         arrives meanwhile waits for it (``__call__``) instead of making a second handler. It writes nothing."""
         done = threading.Event()
-        self._warming = done
-        keep = not self._keeping
-        self._keeping = True
-
-        def start() -> None:
-            try:
-                with self._lock:
-                    if self._closed or self._handler is not None:
-                        return
-                    # The stamp before the build, as a recall takes it: a change during the build is then a change.
-                    stamp = self._stamp()
-                    self._handler, self._made_with = self._build(), stamp
-                    try:
-                        self._handler.warm_vectors(seconds)
-                    except Exception:  # noqa: BLE001 - the first recall opens what is not open
-                        pass
-                    # Warm the query embedding worker and connection before serving prompt recalls; warming the
-                    # vector store alone leaves their startup inside the first recall's budget.
-                    warm_embedding = getattr(self._handler, "warm_embedding", None)
-                    if callable(warm_embedding):
-                        try:
-                            warm_embedding(min(seconds, EMBEDDING_WARM_SECONDS))
-                        except Exception:  # noqa: BLE001 - a provider down now is the first recall's to report
-                            pass
-                    if self._closed or not getattr(self._handler, "runtime_ready", False):
-                        self._discard(later=True)
-            except Exception:  # noqa: BLE001 - a handler that cannot be made now is made by the first recall
-                pass
-            finally:
-                self._used = time.monotonic()
-                done.set()
-                if self._closed:
-                    # A close during the warming did not wait for it (``close``): the handler it made is closed here.
-                    with self._lock:
-                        self._discard(later=True)
+        with self._state_lock:
+            self._warming = done
+            keep = not self._keeping
+            self._keeping = True
 
         def run() -> None:
-            start()
+            self._warm_once(seconds, done)
             if keep:
                 self._keep_warm(seconds)
 
-        threading.Thread(target=run, name="scope-recall-kept-warm", daemon=True).start()
+        try:
+            threading.Thread(target=run, name="scope-recall-kept-warm", daemon=True).start()
+        except BaseException:
+            with self._state_lock:
+                done.set()
+                if keep:
+                    self._keeping = False
+            raise
 
     def _keep_warm(self, seconds: float) -> None:
         """Search the kept handler's vector store again after each ``KEEP_WARM_IDLE_SECONDS`` no recall searched it,
@@ -483,26 +516,74 @@ class KeptRecaller:
         writes nothing. A failed warming is retried once within its background window. Like the start's warming,
         it is not waited for by ``close``, and closes the handler itself when the recaller was closed."""
         while not self._stopped.wait(KEEP_WARM_CHECK_SECONDS):
+            # Reclaim retired vector cache generation mmaps on every tick so idle processes
+            # never pin gigabytes of replaced cache files on Windows.
+            try:
+                from ...vector.sqlite_store import release_stale_readonly_mappings
+
+                release_stale_readonly_mappings()
+            except Exception:  # noqa: BLE001 - best-effort maintenance
+                pass
             if time.monotonic() - self._used < KEEP_WARM_IDLE_SECONDS or not self._lock.acquire(blocking=False):
                 continue
-            self._searching = True
+            discarded = None
             try:
-                for _attempt in range(2):
+                with self._state_lock:
                     if self._closed or self._handler is None:
+                        continue
+                    self._searching = True
+                    handler = self._handler
+                for _attempt in range(2):
+                    if self._closed:
                         break
                     try:
-                        self._handler.warm_vectors(seconds)
+                        handler.warm_vectors(seconds)
                         break
                     except Exception:  # noqa: BLE001 - tried once more, then left to the next recall
                         continue
-                self._used = time.monotonic()
             finally:
-                # Cleared before the recaller is looked at, both under the lock: a close that sees the search still
-                # running leaves the handler to it, and one that does not finds the lock free or the handler closed.
-                self._searching = False
-                if self._closed:
-                    self._discard(later=True)
+                with self._state_lock:
+                    try:
+                        # Cleared before releasing ``_lock``, both under ``_state_lock``: a close that sees the search
+                        # still running leaves the handler to it, and one that does not acquires ``_lock``.
+                        self._used = time.monotonic()
+                        self._searching = False
+                        if self._closed and self._close_waiters == 0 and self._handler is not None:
+                            discarded = self._handler
+                            self._handler = None
+                    finally:
+                        self._lock.release()
+                if discarded is not None:
+                    _close_later(discarded)
+
+    def _ensure_handler(self, handler: Any, made_with: object) -> Any:
+        """Rebuild the kept handler when the stamp changed or none exists, closing any replaced handler first."""
+        stamp = self._stamp()
+        if handler is not None and stamp != made_with:
+            with self._state_lock:
+                if self._handler is handler:
+                    self._handler = None
+            _close_later(handler)
+            handler = None
+        if handler is None:
+            handler = self._build()
+            with self._state_lock:
+                self._handler, self._made_with = handler, stamp
+        return handler
+
+    def _release_busy(self, *pending_discards: Any) -> None:
+        """Release ``_lock`` atomically under ``_state_lock``, reclaiming the handler if ``close`` gave up waiting."""
+        to_close = [item for item in pending_discards if item is not None]
+        with self._state_lock:
+            try:
+                if self._closed and self._close_waiters == 0 and self._handler is not None:
+                    if all(item is not self._handler for item in to_close):
+                        to_close.append(self._handler)
+                    self._handler = None
+            finally:
                 self._lock.release()
+        for item in to_close:
+            _close_later(item)
 
     def __call__(
         self,
@@ -522,61 +603,78 @@ class KeptRecaller:
             warming.wait(max(0.0, budget - (time.monotonic() - received)) * WARM_WAIT_SHARE)
         if not self._lock.acquire(blocking=False):
             return None
+        discard_current = None
         try:
-            if self._closed:
-                return None
-            stamp = self._stamp()
-            if self._handler is not None and stamp != self._made_with:
-                self._discard(later=True)
-            if self._handler is None:
-                self._handler, self._made_with = self._build(), stamp
-            handler = self._handler
+            with self._state_lock:
+                if self._closed:
+                    return None
+                handler, made_with = self._handler, self._made_with
+            handler = self._ensure_handler(handler, made_with)
             try:
                 result = handler.resident_recall_for(
                     payload, current_refs, gaps, max(0.0, budget - (time.monotonic() - received))
                 )
             except BaseException:
-                self._discard(later=True)
+                with self._state_lock:
+                    if self._handler is handler:
+                        self._handler = None
+                discard_current = handler
                 raise
             diagnostics = dataclasses.asdict(handler.diagnostics)
             diagnostics["capability_gaps"] = list(diagnostics.get("capability_gaps") or ())
-            if diagnostics.get("recall_vectors") is True:
-                # Only a recall that searched the index puts off the next keep-warm search: one whose query embedding
-                # failed (a provider or proxy outage) never reaches it, and an hour of such prompts would leave it cold.
-                self._used = time.monotonic()
-            if not getattr(handler, "runtime_ready", False):
-                self._discard(later=True)
+            used_vectors = diagnostics.get("recall_vectors") is True
+            ready = bool(getattr(handler, "runtime_ready", False))
+            with self._state_lock:
+                if used_vectors:
+                    # Only a recall that searched the index puts off the next keep-warm search: one whose query
+                    # embedding failed (a provider or proxy outage) never reaches it, and an hour of such prompts
+                    # would leave it cold.
+                    self._used = time.monotonic()
+                if not ready and self._handler is handler:
+                    self._handler = None
+                    discard_current = handler
             return result, diagnostics
         finally:
-            self._lock.release()
-
-    def _discard(self, *, later: bool = False) -> None:
-        handler, self._handler = self._handler, None
-        if handler is None:
-            return
-        if later:
-            _close_later(handler)
-            return
-        try:
-            handler.close()
-        except Exception:  # noqa: BLE001 - a handler that cannot close is dropped all the same
-            pass
+            self._release_busy(discard_current)
 
     def close(self) -> None:
         """Close the kept handler, once a recall that holds it is done; later recalls get None.  A warming or a
         keep-warm search that holds it (up to ``WARM_SECONDS``) is not waited for: it sees the recaller closed and
         closes its handler itself."""
-        self._closed = True
         self._stopped.set()
-        warming = self._warming
-        if (warming is not None and not warming.is_set()) or self._searching:
-            return
-        if not self._lock.acquire(timeout=CLOSE_WAIT_SECONDS):
-            return
-        try:
-            self._discard()
-        finally:
-            self._lock.release()
+        with self._state_lock:
+            already_closed = self._closed
+            self._closed = True
+            warming = self._warming
+            if (
+                (warming is not None and not warming.is_set())
+                or self._searching
+                or (already_closed and self._handler is None)
+            ):
+                return
+            self._close_waiters += 1
+        handler = None
+        acquired = self._lock.acquire(timeout=CLOSE_WAIT_SECONDS)
+        if not acquired:
+            with self._state_lock:
+                self._close_waiters -= 1
+                if self._close_waiters == 0 and self._handler is not None and self._lock.acquire(blocking=False):
+                    try:
+                        handler, self._handler = self._handler, None
+                    finally:
+                        self._lock.release()
+        else:
+            try:
+                with self._state_lock:
+                    self._close_waiters -= 1
+                    handler, self._handler = self._handler, None
+            finally:
+                self._lock.release()
+        if handler is not None:
+            try:
+                handler.close()
+            except Exception:  # noqa: BLE001 - a handler that cannot close is dropped all the same
+                pass
 
 
 _ACTIVE_RESIDENTS_LOCK = threading.Lock()
@@ -616,7 +714,8 @@ class HookEndpoint:
         self.slots = threading.BoundedSemaphore(MAX_CONCURRENT)
         self.rerank_slots = threading.BoundedSemaphore(MAX_RERANK_CONCURRENT)
         self.lock = threading.Lock()
-        self.inflight: dict[int, float] = {}
+        self._credentials_lock = threading.Lock()
+        self.inflight: dict[int, tuple[tuple[str, str] | None, float]] = {}
         self._rerank_cache_lock = threading.Lock()
         self._rerank_cache: tuple[Any, float, bool] | None = None
         self._advertised_rerank = False
@@ -672,7 +771,7 @@ class HookEndpoint:
         return _build_resident_handler(self.home, host)
 
     def _refresh_credentials(self) -> None:
-        with self.lock:
+        with self._credentials_lock:
             stamp = self._env_stamp()
             if self._credentials is None or stamp == self._env_seen:
                 return
@@ -756,15 +855,22 @@ class HookEndpoint:
         else:
             fallback = None
             selected = None
+            library_fallback = None
+            library_selected = None
             for config, _attached in resident_entries(self.binding):
+                has_vector = self._has_vector_config(config)
+                if library_fallback is None:
+                    library_fallback = config
+                if library_selected is None and has_vector:
+                    library_selected = config
                 if resident_minutes(config.home, config.host) <= 0:
                     continue
                 if fallback is None:
                     fallback = config
-                if self._has_vector_config(config):
+                if has_vector:
                     selected = config
                     break
-            chosen = selected or fallback
+            chosen = selected or fallback or library_selected or library_fallback
             if chosen is not None and not self._stopped.is_set():
                 self._route(chosen).warm()
         if self.resident:
@@ -780,15 +886,35 @@ class HookEndpoint:
             return
         warm_local_reranker(model_dir)
 
-    def _stuck(self) -> bool:
+    @staticmethod
+    def _inflight_entry(value: tuple[tuple[str, str] | None, float] | float) -> tuple[tuple[str, str] | None, float]:
+        if isinstance(value, tuple):
+            return value[0], float(value[1])
+        return None, float(value)
+
+    def _all_slots_stuck(self) -> bool:
+        now = time.monotonic()
         with self.lock:
-            return any(time.monotonic() > due for due in self.inflight.values())
+            entries = [self._inflight_entry(item) for item in self.inflight.values()]
+        return sum(1 for _key, due in entries if now > due) >= MAX_CONCURRENT
+
+    def _stuck(self, route_key: tuple[str, str] | None = None) -> bool:
+        now = time.monotonic()
+        with self.lock:
+            entries = [self._inflight_entry(item) for item in self.inflight.values()]
+        stuck = [(key, due) for key, due in entries if now > due]
+        if not stuck:
+            return False
+        if route_key is None or len(stuck) >= MAX_CONCURRENT:
+            return True
+        return any(key is None or key == route_key for key, _due in stuck)
 
     def stuck_for(self) -> float:
         """How long the oldest recall still running past its time has been so; 0 when none is."""
+        now = time.monotonic()
         with self.lock:
-            now = time.monotonic()
-            return max((now - due for due in self.inflight.values() if now > due), default=0.0)
+            entries = [self._inflight_entry(item) for item in self.inflight.values()]
+        return max((now - due for _key, due in entries if now > due), default=0.0)
 
     def _data_directory(self) -> Path | None:
         if self.binding is not None:
@@ -865,9 +991,13 @@ class HookEndpoint:
                 except OSError:
                     pass
 
+    def _globally_stuck(self) -> bool:
+        """Multi-tenant shared residents stay healthy for /hello and /rerank until all recall slots are overdue."""
+        return self._all_slots_stuck() if (self.resident and self.binding is not None) else self._stuck()
+
     def _answers_hello(self) -> bool:
         """Restore a removed name only if another hook can reach the server in time."""
-        if self._stuck():
+        if self._globally_stuck():
             return False
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=CONNECT_SECONDS)
         started = time.monotonic()

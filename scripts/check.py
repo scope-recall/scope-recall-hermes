@@ -212,6 +212,9 @@ SUITES = {
         "tests/unit/test_storage_adapter_hardening.py",
         "tests/unit/test_hardening_regressions.py",
         "tests/unit/test_storage_and_runtime_hardening.py",
+        "tests/unit/test_production_hardening.py",
+        "tests/unit/test_live_incident_hardening.py",
+        "tests/unit/test_latency_and_overview.py",
     ],
     "contract": [
         "tests/contract/test_revision_receipts.py",
@@ -817,7 +820,7 @@ _IMPACT_PATTERNS = {
     "episodes": ("episode",),
     "delete": ("delete", "purge", "forget", "restore"),
     "time": ("time", "temporal", "deadline", "freshness", "correction", "alias"),
-    "read": ("recall", "retrieval", "policy"),
+    "read": ("recall", "retrieval", "policy", "overview"),
 }
 
 

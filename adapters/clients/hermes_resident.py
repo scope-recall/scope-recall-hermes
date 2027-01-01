@@ -55,7 +55,12 @@ from ..installation import (
     bounded_text,
     load_installation_manifest,
 )
-from ..runtime_wiring import GAP_UNCONFIGURED, TrustedHostRuntime, attach_trusted_host_runtime
+from ..runtime_wiring import (
+    GAP_UNCONFIGURED,
+    TrustedHostRuntime,
+    attach_trusted_host_runtime,
+    recall_log_policy_for,
+)
 from ..shared_entries import attachment_path, read_attachment, read_shared_payload, shared_entry_manifest
 from ..tool_common import FENCED_RECALL, fence_epoch
 from .bounded_call import BoundedCall
@@ -396,7 +401,12 @@ class HermesResidentHandler:
     def __init__(self, target: HermesResidentTarget) -> None:
         self.target = target
         self.host = "hermes"
-        self.core = MemoryCore(CoreConfig(target.to_binding()))
+        binding = target.to_binding()
+        self.core = MemoryCore(
+            CoreConfig(binding, recall_log_policy=recall_log_policy_for(target.runtime_config_path, binding))
+        )
+        self._owned_core: MemoryCore | None = self.core
+        self._retired_cores: list[Any] = []
         self._host_runtime: TrustedHostRuntime | None = None
         self._attaching: BoundedCall | None = None
         self._runtime_attach_attempted = False
@@ -438,7 +448,14 @@ class HermesResidentHandler:
             self.diagnostics.capability_gaps = ("capability_gap:trusted_runtime_invalid",)
             return
         self._host_runtime = host_runtime
+        old_core = self._owned_core if host_runtime.core is not self._owned_core else None
+        if old_core is not None:
+            self._owned_core = None
         self.core = host_runtime.core
+        if old_core is not None:
+            diagnostics = getattr(old_core, "recall_diagnostics", None)
+            if diagnostics is not None and not diagnostics.close(timeout=0.05):
+                self._retired_cores.append(old_core)
         self.diagnostics.capability_gaps = host_runtime.capability_gaps
 
     def _attach(self) -> tuple[TrustedHostRuntime | None, int]:
@@ -484,6 +501,12 @@ class HermesResidentHandler:
         if self._host_runtime is not None:
             runtime, self._host_runtime = self._host_runtime, None
             runtime.close(detach_worker=True)
+        owned_core, self._owned_core = self._owned_core, None
+        retired, self._retired_cores = self._retired_cores, []
+        for core in (*retired, *([owned_core] if owned_core is not None else [])):
+            diagnostics = getattr(core, "recall_diagnostics", None)
+            if diagnostics is not None:
+                diagnostics.close()
 
     def resident_recall_for(
         self, payload: dict[str, Any], current_refs: tuple[str, ...], gaps: tuple[str, ...], remaining: float
@@ -545,12 +568,16 @@ class HermesResidentHandler:
         try:
             with using_vector_trace(trace):
                 result = self._execute(context, cast(RecallRequest, request_raw), options, deadline, prepare_render)
+        except TimeoutError:
+            self.diagnostics.recall_error_detail = "TimeoutError"
+            self.diagnostics.last_reason = "deadline_exceeded"
+            return {}
         except (ContractError, OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
             code = getattr(exc, "code", None)
             self.diagnostics.recall_error_detail = error_detail(
                 f"{type(exc).__name__}:{code}" if isinstance(code, str) else type(exc).__name__
             )
-            self.diagnostics.last_reason = "recall_exception"
+            self.diagnostics.last_reason = "deadline_exceeded" if code == "DEADLINE_EXCEEDED" else "recall_exception"
             return {}
         if self._remaining(deadline) <= 0:
             self.diagnostics.last_reason = "deadline_exceeded"

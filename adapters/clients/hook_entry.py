@@ -13,11 +13,13 @@ if __name__ == "__main__":
 
 import argparse
 import os
+import sqlite3
 import sys
 import time
 from contextlib import closing
 from pathlib import Path
 
+from ...contracts import ContractError
 from ...host_registry import HOOK_CLIENT_HOSTS, HOSTS
 from ...runtime.worker_entry import host_process_credential_environment
 from . import antigravity
@@ -132,13 +134,25 @@ def main(argv: list[str] | None = None) -> int:
             request_recall(location, args.host)
             recaller = Recaller(location, args.host)
             handler.resident_recall = recaller
-        result = _handle(handler, raw, args.host, args.event)
-        emit_result(result, diagnostics=handler.diagnostics, empty=empty)
-        if recaller is not None:
-            outcome = getattr(handler, "resident_outcome", None) or recaller.outcome
-            if outcome is not None:
-                sys.stderr.write(f"CODEX_RECALL_RESIDENT:{outcome}\n")
+        return _dispatch_and_emit(handler, raw, args.host, args.event, empty=empty, recaller=recaller)
+
+
+def _dispatch_and_emit(
+    handler: CodexHookHandler, raw: bytes, host: str, event: str | None, *, empty: str, recaller: object | None
+) -> int:
+    """Run the hook handler and emit native JSON without leaking recoverable storage/OS faults."""
+    try:
+        result = _handle(handler, raw, host, event)
+    except (ContractError, sqlite3.Error, TimeoutError, OSError) as exc:
+        sys.stderr.write(f"CODEX_HOOK:{type(exc).__name__}\n")
+        emit_result({}, empty=empty)
         return 0
+    emit_result(result, diagnostics=handler.diagnostics, empty=empty)
+    if recaller is not None:
+        outcome = getattr(handler, "resident_outcome", None) or getattr(recaller, "outcome", None)
+        if outcome is not None:
+            sys.stderr.write(f"CODEX_RECALL_RESIDENT:{outcome}\n")
+    return 0
 
 
 if __name__ == "__main__":

@@ -520,7 +520,11 @@ def _settle(
     200 came back without the usage the ledger needs.
     """
     try:
-        final = settle(request_id, status, usage, timeout_seconds=max(0.001, seconds_left(deadline)))
+        # Local SQLite settlement needs a real lock/WAL floor even when the outbound HTTP call
+        # exhausted the request deadline, so reservations do not leak as reserved_before_network.
+        final = settle(request_id, status, usage, timeout_seconds=max(1.0, seconds_left(deadline)))
+    except ValueError as settle_exc:
+        return pending if pending is not None else _ledger_error(settle_exc)
     except Exception as settle_exc:
         return pending if pending is not None else settle_exc
     if pending is not None:
@@ -662,9 +666,10 @@ def metered_post(
         http_remaining = seconds_left(deadline)
         if http_remaining <= 0:
             raise AuxiliaryModelError("timeout", request_not_sent=True)
+        http_timeout = http_remaining - min(1.0, http_remaining * 0.1) if http_remaining > 2.0 else http_remaining
         require_outbound()
         status_code, raw = transport.post(
-            endpoint, body=body, headers=headers, timeout_seconds=http_remaining, max_response_bytes=max_response_bytes
+            endpoint, body=body, headers=headers, timeout_seconds=http_timeout, max_response_bytes=max_response_bytes
         )
         status = f"http_{status_code}"
         if status_code != 200:

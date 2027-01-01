@@ -122,6 +122,10 @@ def _preview_page(hook, session, audience, page, rejected):
             occurred_at=entry.occurred_at,
             recorded_at=hook.clock.utc_now(),
         )
+        if hook.host == "codex" and (entry.native_occurrence or (entry.role == "user" and entry.prompt_id)):
+            key = hook.record_reader._key(session, entry, turns, None)
+            if key is not None:
+                event["source_event_key"] = key
         try:
             prepared = prepare_capture(event, context)
         except ContractError as exc:
@@ -161,11 +165,17 @@ def _read_record(hook, path, since, until, authorized, *, execute, rejected):
         return None, {}
     hook.bind_project_root({"cwd": cwd}, audience)
     offset, directory = 0, None
+    openers: dict[str, str | None] = {}
     times, workdirs, count, outcomes = [], set(), 0, {}
     size = path.stat().st_size
     while offset < size:
         page = transcript.read(
-            path, offset, rows=transcript.PARSERS[hook.host], directory=directory, session_id=session
+            path,
+            offset,
+            rows=transcript.PARSERS[hook.host],
+            directory=directory,
+            session_id=session,
+            openers=openers if hook.host == "codex" else None,
         )
         if not page:
             _increment(rejected, "incomplete_record")
@@ -189,7 +199,6 @@ def _read_record(hook, path, since, until, authorized, *, execute, rejected):
                 {"transcript_path": str(path)},
                 time.monotonic() + 30,
                 remote=remote,
-                local_record_path=path,
             )
             for outcome, number in remote.outcomes.items():
                 _increment(outcomes, outcome, number)
@@ -202,6 +211,8 @@ def _read_record(hook, path, since, until, authorized, *, execute, rejected):
             times.extend(entry.occurred_at for entry in accepted)
             workdirs.update(entry.cwd for entry in accepted if entry.cwd)
         directory = page.directory_at(end)
+        if hook.host == "codex":
+            openers = page.openers_at(end)
         offset = end
     if execute:
         return None, outcomes

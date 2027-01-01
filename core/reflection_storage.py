@@ -333,7 +333,14 @@ def publish_observation(tx, group, proposal, *, now):
             recorded_at=now,
         )
         return None
-    tx._check().execute(
+    from . import lineage
+
+    conn = tx._check(write=True)
+    for member in members:
+        lineage.link(
+            conn, "claim", saved.ref, saved.revision, member["ref"], member["revision"], relation="derived_from"
+        )
+    conn.execute(
         "INSERT INTO observations VALUES(?,?,?,?,0)",
         (saved.ref, saved.revision, group["manifest_json"], group["signature"]),
     )

@@ -6,6 +6,7 @@ transactions, and every physical step is fenced by the work lease.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Protocol
@@ -19,6 +20,7 @@ from .failure_policy import BUDGET_PAUSE_ERRORS, CAPACITY_REFUSALS
 from .file_lock import advisory_file_lock
 from .reflection_storage import reflection_job
 from .retained_artifacts import RetainedBlob, erase_retained
+from .secret_patterns import contains_secret_like_text
 from .source_records import StoredSource
 from .worker_entities import defer_held_entity, needs_entity_projection, process_entity_projection
 from .worker_outcomes import (
@@ -87,8 +89,44 @@ def _live_source(tx, ref: str, revision: int) -> StoredSource | None:
     return source
 
 
+def _summary_group_transient(tx, ref: str, revision: int) -> bool:
+    """Whether an active summary part belongs to a group still assembling, waiting, or blocked by an open task."""
+    from .summary_validity import is_conversation_summary, open_task
+
+    version = tx.claims.version(ref, revision)
+    if (
+        version is None
+        or not is_conversation_summary(version)
+        or version.revision != version.current_revision
+        or version.state != "active"
+    ):
+        return False
+    try:
+        tx.claims.require_target(version)
+    except ContractError:
+        return False
+    row = (
+        tx._check()
+        .execute(
+            "SELECT g.* FROM summary_parts p JOIN summary_groups g "
+            "ON g.group_key=p.group_key AND g.generation=p.generation "
+            "WHERE p.claim_ref=? AND p.claim_revision=? AND p.coverage_json!='[]' LIMIT 1",
+            (ref, revision),
+        )
+        .fetchone()
+    )
+    if row is None:
+        return False
+    if row["state"] in {"pending", "waiting", "open_task", "partial"}:
+        return True
+    return row["state"] == "complete" and open_task(tx, row)
+
+
 def _live_claim(tx, ref: str, revision: int):
     """The claim version while it is visible and inside this context."""
+    from .reflection_validity import reflection_live
+    from .summary_validity import is_conversation_summary, summary_live
+
     version = tx.claims.version(ref, revision)
     if version is None:
         return None
@@ -96,6 +134,20 @@ def _live_claim(tx, ref: str, revision: int):
         tx.claims.require_target(version)
     except ContractError:
         return None
+    if is_conversation_summary(version):
+        if (
+            version.revision != version.current_revision
+            or version.state != "active"
+            or not summary_live(tx, ref, revision)
+        ):
+            return None
+    elif version.payload.get("kind") == "observation":
+        if (
+            version.revision != version.current_revision
+            or version.state != "active"
+            or not reflection_live(tx, version)
+        ):
+            return None
     return version
 
 
@@ -132,10 +184,24 @@ def _embed_sources(tx, kind, subject):
     return tuple(tx.claims.live_sources(evidence_refs(subject.payload), subject.scope_id))
 
 
+def _embed_sources_if_live(tx, kind: str, subject):
+    """Resolve live evidence sources, returning None if a claim's sources were superseded or revoked."""
+    try:
+        return _embed_sources(tx, kind, subject)
+    except ContractError as exc:
+        if exc.code in {"SOURCE_MISSING", "VERSION_CONFLICT", "ACCESS_DENIED"}:
+            return None
+        raise
+
+
 def _embed_entries_blocked(storage, context, subjects, kind):
     """Check each projection's source owner without confusing privacy reasons."""
     with storage.read(context, remaining_seconds=1.0) as tx:
-        return any(sources_paused(tx, _embed_sources(tx, kind, subject)) for subject in subjects)
+        for subject in subjects:
+            roots = _embed_sources_if_live(tx, kind, subject)
+            if roots is None or sources_paused(tx, roots):
+                return True
+        return False
 
 
 def _embed_hold_reason(storage, clock, context, subject, kind):
@@ -219,7 +285,9 @@ def prepare_embed_group(storage, clock, context, items, *, embed, started: float
                     if kind == "source"
                     else private.claim_blocked(tx, intervals, subject)
                 )
-                roots = _embed_sources(tx, kind, subject)
+                roots = _embed_sources_if_live(tx, kind, subject)
+                if roots is None:
+                    continue
                 if not blocked and not sources_paused(tx, roots):
                     subjects[kind].append(subject)
                     entry_fences[(subject.ref, subject.revision)] = entry_fence(tx, roots)
@@ -358,7 +426,9 @@ def _read_embed_members(tx, items, kind, prepared_group):
         subject = live(tx, item.subject_ref, item.subject_revision)
         if subject is None:
             continue
-        roots = _embed_sources(tx, kind, subject)
+        roots = _embed_sources_if_live(tx, kind, subject)
+        if roots is None:
+            continue
         prior = getattr(prepared_group, "entry_fences", {}).get((subject.ref, subject.revision), {})
         if sources_paused(tx, roots) or paused_since(tx, prior):
             continue
@@ -452,8 +522,15 @@ def complete_embed_group(storage, clock, context, items, *, published: dict, sta
                 now = clock.utc_now()
                 for item in chunk:
                     key = (item.subject_ref, item.subject_revision)
-                    if _EMBED_SUBJECTS[_subject_kind(item)].live(tx, *key) is None:
-                        recorded[item.work_id] = mark_obsolete(tx, item, now)
+                    kind = _subject_kind(item)
+                    if _EMBED_SUBJECTS[kind].live(tx, *key) is None:
+                        if kind == "claim" and _summary_group_transient(tx, *key):
+                            recorded[item.work_id] = work_result(
+                                tx.work.mark_obsolete(*item.lease, now=now, error_code="summary_in_progress"),
+                                error_code="summary_in_progress",
+                            )
+                        else:
+                            recorded[item.work_id] = mark_obsolete(tx, item, now)
                     elif derivation_changed(tx, published[key]) is not None:
                         recorded[item.work_id] = epoch_changed(tx, item, now)
                     else:
@@ -477,9 +554,11 @@ class _EmbedFence:
     started: float
     budget: float
     dependency_changed: bool = False
+    transient_summary: bool = False
 
     def __call__(self) -> bool:
         self.dependency_changed = False
+        self.transient_summary = False
         remaining = budget_left(self.started, self.clock, self.budget)
         if remaining <= 0:
             return False
@@ -488,19 +567,126 @@ class _EmbedFence:
                 if not tx.work._verify_lease(*self.item.lease, now=self.clock.utc_now()):
                     return False
                 current = self.kind.live(tx, self.item.subject_ref, self.item.subject_revision)
-                if current is None or current.scope_id not in self.context.allowed_scope_ids:
+                if current is None:
+                    self.transient_summary = self.kind.keyword == "claim" and _summary_group_transient(
+                        tx, self.item.subject_ref, self.item.subject_revision
+                    )
                     return False
-                if (current.project_id, current.branch_id) != (self.context.project_id, self.context.branch_id):
+                if current.scope_id not in self.context.allowed_scope_ids or (
+                    current.project_id,
+                    current.branch_id,
+                ) != (self.context.project_id, self.context.branch_id):
                     return False
-                if sources_paused(tx, _embed_sources(tx, self.kind.keyword, current)):
-                    self.dependency_changed = True
+                roots = _embed_sources_if_live(tx, self.kind.keyword, current)
+                if roots is None:
                     return False
-                if derivation_changed(tx, self.dependencies) is not None:
+                if sources_paused(tx, roots) or derivation_changed(tx, self.dependencies) is not None:
                     self.dependency_changed = True
                     return False
                 return True
         except ContractError:
             return False
+
+
+def _retire_transient_summary_embed(storage, clock, context, item, *, started: float, budget: float):
+    """Atomically retire a summary embed only if its group is still transient; otherwise requeue immediately."""
+    if budget_left(started, clock, budget) <= 0:
+        return deadline_result(storage, context, item)
+    with storage.write(context, remaining_seconds=max(0.001, budget_left(started, clock, budget))) as tx:
+        now = clock.utc_now()
+        if not tx.work._verify_lease(*item.lease, now=now):
+            return stale_result(tx, item)
+        if _summary_group_transient(tx, item.subject_ref, item.subject_revision):
+            return work_result(
+                tx.work.mark_obsolete(*item.lease, now=now, error_code="summary_in_progress"),
+                error_code="summary_in_progress",
+            )
+        return work_result(
+            tx.work.defer_without_attempt(*item.lease, now=now, error_code="summary_ready", seconds=0),
+            error_code="summary_ready",
+        )
+
+
+def _embed_precheck(storage, clock, context, item, kind, prepared_group, window: tuple[float, float]):
+    """Read live embed subject, transient summary state, pause hold, and derivation fence in one RO transaction."""
+    started, budget = window
+    with storage.read(context, remaining_seconds=budget_left(started, clock, budget)) as tx:
+        subject = kind.live(tx, item.subject_ref, item.subject_revision)
+        roots = () if subject is None else _embed_sources_if_live(tx, kind.keyword, subject)
+        if subject is not None and roots is None:
+            subject = None
+            roots = ()
+        transient_summary = (
+            subject is None
+            and kind.keyword == "claim"
+            and _summary_group_transient(tx, item.subject_ref, item.subject_revision)
+        )
+        prior_entries = getattr(prepared_group, "entry_fences", {}).get((item.subject_ref, item.subject_revision), {})
+        entry_paused = sources_paused(tx, roots) or paused_since(tx, prior_entries)
+        dependencies = (
+            None
+            if subject is None
+            else read_derivation_fence(
+                tx,
+                scope_id=item.scope_id,
+                sources=roots,
+                claims=((subject.ref, subject.revision),) if kind.keyword == "claim" else (),
+            )
+        )
+    if transient_summary:
+        return (
+            None,
+            None,
+            _retire_transient_summary_embed(storage, clock, context, item, started=started, budget=budget),
+        )
+    if subject is None:
+        return (
+            None,
+            None,
+            finalize_work(
+                storage, clock, context, item, "obsolete", "authority_revoked", started=started, budget=budget
+            ),
+        )
+    if entry_paused:
+        return None, None, hold_for_entry_state(storage, clock, context, item, started=started, budget=budget)
+    return subject, dependencies, None
+
+
+def _prepare_single_embed(
+    storage, clock, context, item, target: tuple[Any, Any, Any], finish, window: tuple[float, float]
+):
+    """Run single-item embedding preparation with privacy/entry-state hold fences."""
+    kind, subject, prepare = target
+    started, budget = window
+    reason = _embed_hold_reason(storage, clock, context, subject, kind.keyword)
+    if reason:
+        hold = hold_for_private_mode if reason == "private_mode" else hold_for_entry_state
+        return None, hold(storage, clock, context, item, started=started, budget=budget)
+    try:
+        with private.using_outbound_check(lambda: _embed_blocked(storage, clock, context, (subject,), kind.keyword)):
+            request_end = provider_prepare_budget(clock, started, budget)
+            return prepare(subject, remaining_seconds=budget_left(started, clock, request_end)), None
+    except Exception as exc:
+        return None, finish(*port_failure(exc), error_detail=_refusal_field(exc))
+
+
+def _complete_embed_write(storage, clock, context, item, kind, dependencies, window: tuple[float, float]):
+    """Finalize an embed work item in SQLite after physical vector publication."""
+    started, budget = window
+    now = clock.utc_now()
+    if budget_left(started, clock, budget) <= 0:
+        return deadline_result(storage, context, item)
+    with storage.write(context, remaining_seconds=budget_left(started, clock, budget)) as tx:
+        if kind.live(tx, item.subject_ref, item.subject_revision) is None:
+            if kind.keyword == "claim" and _summary_group_transient(tx, item.subject_ref, item.subject_revision):
+                return work_result(
+                    tx.work.mark_obsolete(*item.lease, now=now, error_code="summary_in_progress"),
+                    error_code="summary_in_progress",
+                )
+            return mark_obsolete(tx, item, now)
+        if derivation_changed(tx, dependencies) is not None:
+            return epoch_changed(tx, item, now)
+        return work_result(tx.work.complete(*item.lease, now=now))
 
 
 def process_embed(
@@ -515,72 +701,41 @@ def process_embed(
     prepared_group: dict | None = None,
     published_group: frozenset | None = None,
 ) -> tuple[str, str | None, str]:
-    """Embed one source or claim revision so the derived layer is searchable.
-
-    Publication is at-most-once against a live subject.  The worker owns the
-    first fence check; a port must call ``lease_guard`` again at its physical
-    publication boundary, but it is never entered after a stale or deleted
-    subject, or one whose suppression, blocks or identity changed, is observed
-    here.  Captures and writes to other objects do not stop publication.
-    """
+    """Embed one source or claim revision so the derived layer is searchable."""
     kind = _EMBED_SUBJECTS[_subject_kind(item)]
     finish = partial(finalize_work, storage, clock, context, item, started=started, budget=budget)
-    with storage.read(context, remaining_seconds=budget_left(started, clock, budget)) as tx:
-        subject = kind.live(tx, item.subject_ref, item.subject_revision)
-        roots = () if subject is None else _embed_sources(tx, kind.keyword, subject)
-        prior_entries = getattr(prepared_group, "entry_fences", {}).get((item.subject_ref, item.subject_revision), {})
-        entry_paused = sources_paused(tx, roots) or paused_since(tx, prior_entries)
-        dependencies = (
-            None
-            if subject is None
-            else read_derivation_fence(
-                tx,
-                scope_id=item.scope_id,
-                sources=roots,
-                claims=((subject.ref, subject.revision),) if kind.keyword == "claim" else (),
-            )
-        )
-    if subject is None or entry_paused:
-        return (
-            finish("obsolete", "authority_revoked")
-            if subject is None
-            else hold_for_entry_state(storage, clock, context, item, started=started, budget=budget)
-        )
-    prepare = getattr(embed, kind.prepare, None)
-    publish = getattr(embed, kind.publish, None)
+    subject, dependencies, early = _embed_precheck(
+        storage, clock, context, item, kind, prepared_group, (started, budget)
+    )
+    if early is not None:
+        return early
+    prepare, publish = getattr(embed, kind.prepare, None), getattr(embed, kind.publish, None)
     if prepare is None or publish is None:
-        # A port without support for this subject is a capability gap, not a
-        # failure: the item waits instead of burning its attempts.
         return finish("retry", "model_unavailable")
     prepared = None if prepared_group is None else prepared_group.get((item.subject_ref, item.subject_revision))
     if prepared is None:
-        reason = _embed_hold_reason(storage, clock, context, subject, kind.keyword)
-        if reason:
-            hold = hold_for_private_mode if reason == "private_mode" else hold_for_entry_state
-            return hold(storage, clock, context, item, started=started, budget=budget)
-        try:
-            with private.using_outbound_check(
-                lambda: _embed_blocked(storage, clock, context, (subject,), kind.keyword)
-            ):
-                request_end = provider_prepare_budget(clock, started, budget)
-                prepared = prepare(subject, remaining_seconds=budget_left(started, clock, request_end))
-        except Exception as exc:
-            return finish(*port_failure(exc), error_detail=_refusal_field(exc))
+        prepared, prep_early = _prepare_single_embed(
+            storage, clock, context, item, (kind, subject, prepare), finish, (started, budget)
+        )
+        if prep_early is not None:
+            return prep_early
     if budget_left(started, clock, budget) <= 0:
         return deadline_result(storage, context, item)
-
     lease_guard = _EmbedFence(storage, clock, context, item, kind, dependencies, started, budget)
-
     if not lease_guard():
         if budget_left(started, clock, budget) <= 0:
             return deadline_result(storage, context, item)
-        disposition, code = (
-            ("retry", "memory_epoch_changed") if lease_guard.dependency_changed else ("obsolete", "authority_revoked")
+        if lease_guard.transient_summary:
+            return _retire_transient_summary_embed(storage, clock, context, item, started=started, budget=budget)
+        return finish(
+            *(
+                ("retry", "memory_epoch_changed")
+                if lease_guard.dependency_changed
+                else ("obsolete", "authority_revoked")
+            )
         )
-        return finish(disposition, code)
-    already_published = published_group is not None and (item.subject_ref, item.subject_revision) in published_group
-    try:
-        if not already_published:
+    if published_group is None or (item.subject_ref, item.subject_revision) not in published_group:
+        try:
             publish(
                 prepared,
                 **{kind.keyword: subject},
@@ -589,19 +744,13 @@ def process_embed(
                 lease_guard=lease_guard,
                 remaining_seconds=budget_left(started, clock, budget),
             )
-    except Exception as exc:
-        if lease_guard.dependency_changed and isinstance(exc, ContractError):
-            return finish("retry", "memory_epoch_changed")
-        return finish(*port_failure(exc), error_detail=_refusal_field(exc))
-    now = clock.utc_now()
-    if budget_left(started, clock, budget) <= 0:
-        return deadline_result(storage, context, item)
-    with storage.write(context, remaining_seconds=budget_left(started, clock, budget)) as tx:
-        if kind.live(tx, item.subject_ref, item.subject_revision) is None:
-            return mark_obsolete(tx, item, now)
-        if derivation_changed(tx, dependencies) is not None:
-            return epoch_changed(tx, item, now)
-        return work_result(tx.work.complete(*item.lease, now=now))
+        except Exception as exc:
+            if lease_guard.dependency_changed and isinstance(exc, ContractError):
+                return finish("retry", "memory_epoch_changed")
+            if lease_guard.transient_summary and isinstance(exc, ContractError):
+                return _retire_transient_summary_embed(storage, clock, context, item, started=started, budget=budget)
+            return finish(*port_failure(exc), error_detail=_refusal_field(exc))
+    return _complete_embed_write(storage, clock, context, item, kind, dependencies, (started, budget))
 
 
 def _projection_entry_paused(storage, clock, context, item, started, budget):
@@ -768,15 +917,27 @@ def process_rebuild_projection(
         return result
 
 
-def _refusal_field(exc: BaseException) -> str | None:
-    """The field a port named when it refused, so the receipt says why.
+_SAFE_ERROR_TYPE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
-    ``storage_unavailable`` alone tells an operator nothing when the companion
-    simply has no fenced write, and the contract field it carries would never
-    reach ``work_error_details``.
+
+def _refusal_field(exc: BaseException) -> str | None:
+    """The sanitized field or auxiliary error detail a port named when it refused.
+
+    ``storage_unavailable`` or bare ``http_400`` alone tells an operator little
+    when the companion had no fenced write or the provider returned a specific
+    error class; keep only identifier-safe metadata, never response bodies.
     """
-    field = getattr(exc, "field", None) if isinstance(exc, ContractError) else None
-    return field if isinstance(field, str) and field and field != "payload" else None
+    if isinstance(exc, ContractError):
+        field = getattr(exc, "field", None)
+        return field if isinstance(field, str) and field and field != "payload" else None
+    error_type = getattr(exc, "error_type", None)
+    if isinstance(error_type, str) and error_type:
+        detail = getattr(exc, "detail", None)
+        if error_type == "http_status" and isinstance(detail, str) and detail.isdigit() and len(detail) == 3:
+            return f"http_status_{detail}"
+        if _SAFE_ERROR_TYPE_RE.fullmatch(error_type) and not contains_secret_like_text(error_type):
+            return error_type
+    return None
 
 
 def _storage_code(exc: BaseException) -> str:

@@ -9,6 +9,7 @@ enumerated and how the released statements are grouped.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Callable
 
@@ -24,7 +25,7 @@ from . import private
 from .aliases import entity_alias_proof, validate_alias_source, validate_alias_target
 from .candidate_lifecycle import SELF_SUBJECTS, is_self_subject, normalize_subject_token
 from .claim_storage import parse_source_ref
-from .claims import ClaimVersion, effective_origin, evidence_refs, select_effective
+from .claims import ClaimVersion, canonical_time, effective_origin, evidence_refs, select_effective
 from .model_content import WITHHELD_PREFIX, withhold_secret_items
 from .recall_budget import canonical_render_json
 from .retrieval_hydration import evidence_entries, evidence_source_contexts
@@ -427,11 +428,29 @@ def _select_versions(tx, refs: tuple[str, ...], now: str, *, via_alias: bool = F
     return tuple(selected)
 
 
+def _profile_ordered_versions(versions: Iterable[ClaimVersion]) -> list[ClaimVersion]:
+    """Order profile statements by salience (pinned, importance, recency) with deterministic tie-breaks."""
+    ordered = sorted(versions, key=_sort_key)
+    ordered.sort(
+        key=lambda version: (
+            int(bool(version.pinned)),
+            int(version.importance),
+            canonical_time(version.recorded_from) or "",
+        ),
+        reverse=True,
+    )
+    return ordered
+
+
 def _clip_candidate_refs(
-    *groups: tuple[str, ...], reserved: tuple[ObjectRef, ...] = ()
+    *groups: tuple[str, ...], reserved: tuple[ObjectRef, ...] = (), preserve_order: bool = False
 ) -> tuple[tuple[str, ...], bool]:
     """Bound the union with the identity proof; selected targets already in it cost no extra release objects."""
-    merged = sorted({ref for group in groups for ref in group})
+    merged = (
+        list(dict.fromkeys(ref for group in groups for ref in group))
+        if preserve_order
+        else sorted({ref for group in groups for ref in group})
+    )
     proof_refs = {item.ref for item in reserved}
     room = max(0, CANDIDATE_CAP - len(reserved))
     additional = [ref for ref in merged if ref not in proof_refs]
@@ -441,9 +460,9 @@ def _clip_candidate_refs(
 
 
 def _clip_versions_for_view(
-    versions: tuple[ClaimVersion, ...], *, max_items: int
+    versions: tuple[ClaimVersion, ...], *, max_items: int, salience_order: bool = False
 ) -> tuple[tuple[ClaimVersion, ...], bool]:
-    ordered = tuple(sorted(versions, key=_sort_key))
+    ordered = tuple(_profile_ordered_versions(versions) if salience_order else sorted(versions, key=_sort_key))
     return ordered[:max_items], len(ordered) > max_items
 
 
@@ -774,10 +793,12 @@ def read_profile(storage, clock, context: TrustedContext, request) -> dict:
     def select(tx, now: str, subject: str, resolution: _AliasResolution) -> _Selection:
         via_alias = resolution.status == "resolved"
         names = _filter_readable_names(context, resolution.subjects or (subject,), via_alias=via_alias)
-        groups = tuple(tx.claims.list_refs(subject=name, limit=CANDIDATE_CAP) for name in names)
-        clipped, overflow = _clip_candidate_refs(*groups, reserved=resolution.fence)
+        refs = tx.claims.list_profile_refs(tuple(names), limit=CANDIDATE_CAP) if names else ()
+        clipped, overflow = _clip_candidate_refs(refs, reserved=resolution.fence, preserve_order=True)
         versions, truncated = _clip_versions_for_view(
-            _select_versions(tx, clipped, now, via_alias=via_alias), max_items=payload["max_items"]
+            _select_versions(tx, clipped, now, via_alias=via_alias),
+            max_items=payload["max_items"],
+            salience_order=True,
         )
         return _Selection(versions, resolution.scan_capped or overflow, truncated)
 
@@ -786,7 +807,7 @@ def read_profile(storage, clock, context: TrustedContext, request) -> dict:
         return _unavailable(payload, epoch=loaded.epoch, extra_gaps=loaded.gaps)
     sections = _empty_sections()
     disputed: list[dict] = []
-    for version in sorted(loaded.versions.values(), key=_sort_key):
+    for version in _profile_ordered_versions(loaded.versions.values()):
         item = _claim_item(version, loaded.contexts.get(version.ref), entries=loaded.entries.get(version.ref))
         kind = version.payload["kind"]
         if version.state == "disputed":

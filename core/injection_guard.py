@@ -86,7 +86,9 @@ def record_scan_deadline(tx, rows, verdict, now):
             (rows[0]["event_id"], rows[0]["source_revision"]),
         )
         for work_id, lease_token in matches:
-            record_error_detail(conn, work_id, lease_token, now=now, stage="source_scan", code="scan_time_budget")
+            record_error_detail(
+                conn, work_id, lease_token, now=now, stage="source_scan", code="scan_time_budget", retain=False
+            )
 
 
 def _scan_events(tx, events, remaining_seconds, policy, max_windows):
@@ -325,28 +327,57 @@ def held_roots_sql(seed: str, *, states=False) -> str:
         AND s.state!='released' AND h.read_blocked=0"""
 
 
+def _held_event_ids(tx) -> frozenset[str]:
+    """Resolve all event_ids belonging to any non-released source_safety group once per read snapshot."""
+    conn = tx._check()
+
+    def load() -> frozenset[str]:
+        if (
+            conn.execute(
+                "SELECT 1 FROM source_safety WHERE state IN ('quarantined','pending_review') LIMIT 1"
+            ).fetchone()
+            is None
+        ):
+            return frozenset()
+        group_match = GROUP_MATCH.replace("e.scope_id", "+e.scope_id").replace("e.session_id", "+e.session_id")
+        # Force source_group_key lookup on e from the small held source_safety set (usually tens/hundreds of rows).
+        rows = conn.execute(
+            f"""SELECT DISTINCT e.event_id
+            FROM source_safety s
+            CROSS JOIN source_events h ON h.event_id=s.source_ref
+                AND h.source_revision=s.source_revision AND h.read_blocked=0
+            CROSS JOIN source_events e ON {group_match}
+            WHERE s.state IN ('quarantined','pending_review')"""
+        ).fetchall()
+        return frozenset(row[0] for row in rows)
+
+    return tx.remembered(("source_safety_held_events",), load)
+
+
 def blocked_refs(tx, kind, refs) -> frozenset[str]:
     """Return held groups and their dependent objects through the common visibility gate."""
     wanted = tuple(dict.fromkeys(refs))
     if not wanted:
         return frozenset()
-    conn = tx._check()
-    # A read transaction has a stable snapshot; a write transaction's
-    # ``remembered`` deliberately reloads after a hold changes in that transaction.
-    held = tx.remembered(
-        ("source_safety_has_holds",),
-        lambda: (
-            conn.execute(
-                "SELECT 1 FROM source_safety WHERE state IN ('quarantined','pending_review') LIMIT 1"
-            ).fetchone()
-            is not None
-        ),
-    )
-    if not held:
+    held_events = _held_event_ids(tx)
+    if not held_events:
         return frozenset()
+    conn = tx._check()
+    # Walk lineage from wanted objects, matching leaf events against the pre-resolved held_events set without
+    # re-joining source_events per candidate row.
     rows = conn.execute(
-        held_roots_sql("SELECT value,?,value FROM json_each(?)"),
-        (kind, json.dumps(wanted)),
+        """WITH RECURSIVE lineage(root,kind,ref) AS (
+            SELECT value,?,value FROM json_each(?)
+            UNION
+            SELECT l.root,d.dependency_kind,d.dependency_ref FROM lineage l JOIN object_dependencies d
+            ON d.object_kind=l.kind AND d.object_ref=l.ref
+            UNION
+            SELECT l.root,'event',e.source_ref FROM lineage l JOIN evidence_links e
+            ON e.object_kind=l.kind AND e.object_ref=l.ref
+        )
+        SELECT DISTINCT l.root FROM lineage l
+        WHERE l.kind='event' AND l.ref IN (SELECT value FROM json_each(?))""",
+        (kind, json.dumps(wanted), json.dumps(sorted(held_events))),
     )
     return frozenset(row[0] for row in rows)
 

@@ -165,6 +165,35 @@ def _operator_retry_ids(value: str) -> tuple[str, ...]:
     return tuple(_OPERATOR_TOKEN.findall(value))
 
 
+def _skip_projections_sql(skip_projections: frozenset[str]) -> str:
+    """Build the SQL exclusion predicate for skipped ``rebuild_projection`` sublanes."""
+    if not skip_projections:
+        return ""
+    skip_sql = ""
+    if "summary" in skip_projections:
+        skip_sql += (
+            " AND NOT (work_type='rebuild_projection' AND EXISTS("
+            "SELECT 1 FROM summary_parts sp "
+            "WHERE sp.claim_ref=work_items.subject_ref AND sp.claim_revision=work_items.subject_revision))"
+        )
+    if "reflection" in skip_projections:
+        skip_sql += (
+            " AND NOT (work_type='rebuild_projection' AND EXISTS("
+            "SELECT 1 FROM reflection_groups rg "
+            "WHERE rg.job_ref=work_items.subject_ref AND rg.job_revision=work_items.subject_revision))"
+        )
+    if "entity" in skip_projections:
+        skip_sql += (
+            " AND NOT (work_type='rebuild_projection' AND subject_ref LIKE 'claim-%' AND EXISTS("
+            "SELECT 1 FROM claims c JOIN claim_versions v "
+            "ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
+            "WHERE c.claim_id=work_items.subject_ref AND v.revision=work_items.subject_revision "
+            "AND c.kind IN ('fact','preference','constraint','decision','intention') "
+            "AND v.state='active' AND v.entity_resolved=0))"
+        )
+    return skip_sql
+
+
 def _parse_time(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
@@ -285,7 +314,9 @@ class WorkItems(EmbeddingQueue):
             .fetchone()[0]
         )
 
-    def other_work_ready(self, *, now: str, kinds: frozenset[str]) -> bool:
+    def other_work_ready(
+        self, *, now: str, kinds: frozenset[str], skip_projections: frozenset[str] = frozenset()
+    ) -> bool:
         """Whether any of these work types has a row ready to claim now.
 
         The caller passes what this pass can still do, so a queue it cannot
@@ -296,15 +327,33 @@ class WorkItems(EmbeddingQueue):
             return False
         visible, params = self._visible_filter()
         marks = _marks(sorted(kinds))
+        skip_sql = _skip_projections_sql(skip_projections)
         return (
             self._tx._check()
             .execute(
                 f"""SELECT 1 FROM work_items WHERE state='pending' AND work_type IN ({marks})
-                AND available_at<=? AND {visible} LIMIT 1""",
+                AND available_at<=? AND {visible}{skip_sql} LIMIT 1""",
                 (*sorted(kinds), now, *params),
             )
             .fetchone()
             is not None
+        )
+
+    def ready_work_types(
+        self, *, now: str, kinds: frozenset[str], skip_projections: frozenset[str] = frozenset()
+    ) -> frozenset[str]:
+        """Return the subset of ``kinds`` that currently have at least one ready pending item."""
+        if not kinds:
+            return frozenset()
+        visible, params = self._visible_filter()
+        conn = self._tx._check()
+        skip_sql = _skip_projections_sql(skip_projections)
+        sql = (
+            f"SELECT 1 FROM work_items WHERE work_type=? AND state='pending' AND available_at<=? "
+            f"AND {visible}{skip_sql} LIMIT 1"
+        )
+        return frozenset(
+            kind for kind in sorted(kinds) if conn.execute(sql, (kind, now, *params)).fetchone() is not None
         )
 
     def _context_denial(self, row) -> str | None:
@@ -399,28 +448,7 @@ class WorkItems(EmbeddingQueue):
         visible, params = self._visible_filter()
         kinds = sorted(allowed_work_types)
         self.release_stale(now)
-        skip_sql = ""
-        if "summary" in skip_projections:
-            skip_sql += (
-                " AND NOT (work_type='rebuild_projection' AND EXISTS("
-                "SELECT 1 FROM summary_parts sp "
-                "WHERE sp.claim_ref=work_items.subject_ref AND sp.claim_revision=work_items.subject_revision))"
-            )
-        if "reflection" in skip_projections:
-            skip_sql += (
-                " AND NOT (work_type='rebuild_projection' AND EXISTS("
-                "SELECT 1 FROM reflection_groups rg "
-                "WHERE rg.job_ref=work_items.subject_ref AND rg.job_revision=work_items.subject_revision))"
-            )
-        if "entity" in skip_projections:
-            skip_sql += (
-                " AND NOT (work_type='rebuild_projection' AND subject_ref LIKE 'claim-%' AND EXISTS("
-                "SELECT 1 FROM claims c JOIN claim_versions v "
-                "ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
-                "WHERE c.claim_id=work_items.subject_ref AND v.revision=work_items.subject_revision "
-                "AND c.kind IN ('fact','preference','constraint','decision','intention') "
-                "AND v.state='active' AND v.entity_resolved=0))"
-            )
+        skip_sql = _skip_projections_sql(skip_projections)
         rows = conn.execute(
             f"""SELECT work_id,work_type FROM work_items
                 WHERE state='pending' AND available_at<=? AND {visible} AND work_type IN ({_marks(kinds)}){skip_sql}
@@ -1224,13 +1252,15 @@ class WorkItems(EmbeddingQueue):
         )
         return WorkMutation(work_id, "failed", "failed", lease_token)
 
-    def mark_obsolete(self, work_id: int, lease_token: int, owner: str, *, now: str) -> WorkMutation:
+    def mark_obsolete(
+        self, work_id: int, lease_token: int, owner: str, *, now: str, error_code: str = "authority_revoked"
+    ) -> WorkMutation:
         conn = self._tx._check(write=True)
         if not self._verify_lease(work_id, lease_token, owner, now=now):
             return self._stale_mutation(conn, work_id)
         conn.execute(
-            f"""UPDATE work_items SET state='obsolete',lease_owner=NULL,lease_until=NULL,last_error_code='authority_revoked'
+            f"""UPDATE work_items SET state='obsolete',lease_owner=NULL,lease_until=NULL,last_error_code=?
                WHERE {_LEASED_ROW}""",
-            (work_id, lease_token, owner),
+            (error_code, work_id, lease_token, owner),
         )
         return WorkMutation(work_id, "obsolete", "obsolete", lease_token)

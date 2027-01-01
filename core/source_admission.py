@@ -50,7 +50,7 @@ def _scheduling_decision(tx, source, policy):
     return decision
 
 
-def observe_admitted(tx, clock, sources, *, matched_by_version=None):
+def observe_admitted(tx, clock, sources, *, matched_by_version=None, defer_matching: bool = False):
     """Observe admitted, current, unsuppressed versions after immediate capture mutations."""
     triggers = []
     for source, decision in sources:
@@ -68,7 +68,11 @@ def observe_admitted(tx, clock, sources, *, matched_by_version=None):
                 )
                 triggers.append(
                     tx.candidates.observe_source(
-                        source.ref, source.revision, observed_at=clock.utc_now(), _matched=prematched
+                        source.ref,
+                        source.revision,
+                        observed_at=clock.utc_now(),
+                        _matched=prematched,
+                        _deferred=defer_matching and prematched is None,
                     )
                 )
     return triggers

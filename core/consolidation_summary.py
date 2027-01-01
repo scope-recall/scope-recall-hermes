@@ -362,7 +362,14 @@ def apply_summary(tx, fence, kind, proposal, scope_id, now):
             raise
         mark_partial(conn, fence.work_id, kind + "_qualification_failed", now)
         record_error_detail(
-            conn, fence.work_id, fence.lease_token, now=now, stage="summary", code=exc.code, field=exc.field
+            conn,
+            fence.work_id,
+            fence.lease_token,
+            now=now,
+            stage="summary",
+            code=exc.code,
+            field=exc.field,
+            retain=False,
         )
         return None
     finally:

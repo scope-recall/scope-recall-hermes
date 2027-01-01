@@ -290,6 +290,7 @@ def _post(
     *,
     endpoint: str = "/hook",
     spooled: Path | None = None,
+    record_away: bool = True,
 ) -> dict[str, Any] | None:
     """The server's answer, or None when it could not be reached in time or refused.
 
@@ -311,7 +312,8 @@ def _post(
         try:
             connection.connect()
         except OSError as exc:
-            _connection_failed(config, event, exc)
+            if record_away:
+                _connection_failed(config, event, exc)
             return None
         if endpoint == "/hook":
             with _bound_connection(connection, token, config["url"]):
@@ -503,9 +505,11 @@ def hermes_tool(config: dict[str, Any], name: str, arguments: dict, meta: dict) 
     payload = meta.get("scope-recall/hermes")
     if not isinstance(payload, dict):
         return '{"error":"ACCESS_DENIED"}'
-    checked = _hermes_checked(config, {**payload, "tool_read": True}, 1.0) if isinstance(payload, dict) else None
-    if checked is None or checked.get("_refused") or checked.get("_oversized"):
+    checked = _hermes_checked(config, {**payload, "tool_read": True}, 4.5)
+    if checked is None or checked.get("_oversized"):
         return None
+    if checked.get("_refused"):
+        return '{"error":"ACCESS_DENIED"}'
     try:
         with hermes_queue.sending(config):
             answer = _post(
@@ -516,13 +520,47 @@ def hermes_tool(config: dict[str, Any], name: str, arguments: dict, meta: dict) 
                     "method": "tools/call",
                     "params": {"name": name, "arguments": arguments, "_meta": meta},
                 },
-                6.0,
+                15.0,
                 endpoint="/mcp",
             )
     except TimeoutError:
         return None
-    result = (answer or {}).get("result", {})
-    return next((row["text"] for row in result.get("content", []) if row.get("type") == "text"), None)
+    result = answer.get("result") if isinstance(answer, dict) else None
+    if not isinstance(result, dict):
+        return None
+    content = result.get("content")
+    if not isinstance(content, list):
+        return None
+    return next(
+        (
+            row["text"]
+            for row in content
+            if isinstance(row, dict) and row.get("type") == "text" and isinstance(row.get("text"), str)
+        ),
+        None,
+    )
+
+
+def hermes_tool_schemas(config: dict[str, Any], timeout: float = 1.5) -> dict[str, dict[str, Any]] | None:
+    """Query the remote MCP server's advertised tool input schemas without triggering away cooldown."""
+    if _server_away(config) or not config.get("url") or not config.get("token_file"):
+        return None
+    answer = _post(
+        config,
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        timeout,
+        endpoint="/mcp",
+        record_away=False,
+    )
+    result = answer.get("result") if isinstance(answer, dict) else None
+    tools = result.get("tools") if isinstance(result, dict) else None
+    if not isinstance(tools, list):
+        return None
+    return {
+        row["name"]: row["inputSchema"]
+        for row in tools
+        if isinstance(row, dict) and isinstance(row.get("name"), str) and isinstance(row.get("inputSchema"), dict)
+    }
 
 
 # -- private state before anything is sent -----------------------------------
@@ -571,6 +609,36 @@ def _remember_private_rules(config: dict[str, Any], answer: dict[str, Any]) -> N
             pass
 
 
+def _merge_private_batch(
+    state: dict[str, Any] | None,
+    decisions: dict[Any, bool],
+    full_decisions: dict[Any, bool],
+    batch: list[Any],
+    answer: dict[str, Any],
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    """Fold one remote private-check batch response using fail-closed OR on duplicate timestamps."""
+    if type(answer.get("rule_marker")) is int and "rule_marker" not in body:
+        body["rule_marker"] = answer["rule_marker"]
+    verdicts = answer.get("decisions")
+    if isinstance(verdicts, list) and len(verdicts) == len(batch):
+        for moment, verdict in zip(batch, verdicts, strict=True):
+            decisions[moment] = decisions.get(moment, False) or bool(verdict)
+    full = answer.get("full_decisions")
+    if not isinstance(full, list) or len(full) != len(batch):
+        full = [answer["capture_blocked"]] * len(batch)
+    for moment, verdict in zip(batch, full, strict=True):
+        full_decisions[moment] = full_decisions.get(moment, False) or bool(verdict)
+    if state is None:
+        state = dict(answer)
+    else:
+        state["capture_blocked"] |= answer["capture_blocked"]
+        state["recall_blocked"] |= answer["recall_blocked"]
+    if type(answer.get("private_rules")) is bool:
+        state["private_rules"] = answer["private_rules"]
+    return state
+
+
 def _private_check(config: dict[str, Any], body: dict[str, Any], timeout: float) -> dict[str, Any] | None:
     """Check all record instants in bounded metadata requests before sending any content."""
     if timeout <= 0:
@@ -593,8 +661,8 @@ def _private_check(config: dict[str, Any], body: dict[str, Any], timeout: float)
         if calibration.get("recall_blocked") and not has_record:
             return calibration
     state = None
-    decisions = {}
-    full_decisions = {}
+    decisions: dict[Any, bool] = {}
+    full_decisions: dict[Any, bool] = {}
     for start in range(0, len(moments), 64):
         left = until - time.monotonic()
         if left <= 0:
@@ -603,22 +671,7 @@ def _private_check(config: dict[str, Any], body: dict[str, Any], timeout: float)
         answer = _private_batch(config, body, batch, left)
         if answer is None:
             return None
-        if type(answer.get("rule_marker")) is int and "rule_marker" not in body:
-            body["rule_marker"] = answer["rule_marker"]
-        verdicts = answer.get("decisions")
-        if isinstance(verdicts, list) and len(verdicts) == len(batch):
-            decisions.update(zip(batch, verdicts, strict=True))
-        full = answer.get("full_decisions")
-        if not isinstance(full, list) or len(full) != len(batch):
-            full = [answer["capture_blocked"]] * len(batch)
-        full_decisions.update(zip(batch, full, strict=True))
-        if state is None:
-            state = dict(answer)
-        else:
-            state["capture_blocked"] |= answer["capture_blocked"]
-            state["recall_blocked"] |= answer["recall_blocked"]
-        if type(answer.get("private_rules")) is bool:
-            state["private_rules"] = answer["private_rules"]
+        state = _merge_private_batch(state, decisions, full_decisions, batch, answer, body)
     if state is not None:
         state["event_decisions"] = decisions
         state["full_event_decisions"] = full_decisions
@@ -641,6 +694,8 @@ def _send_private_batch(
             _set_socket_timeout(connection, until)
             response = connection.getresponse()
             return response.status, response.read()
+        except TimeoutError:
+            raise
         except (OSError, http.client.HTTPException):
             if not borrowed or attempt == 1:
                 raise
@@ -657,7 +712,7 @@ def _private_batch(
     answer means the state could not be verified: the caller must not send the
     hook's content.
     """
-    until = time.monotonic() + min(3.0, max(1.0, timeout * 0.4), timeout)
+    until = time.monotonic() + min(4.5, max(1.5, timeout * 0.5), timeout)
     payload = body.get("payload")
     if not isinstance(payload, dict):
         return None
@@ -700,7 +755,8 @@ def _private_batch(
         answer = json.loads(raw.decode("utf-8"))
         if isinstance(answer, dict) and isinstance(answer.get("clock"), dict) and "received_at" not in answer["clock"]:
             answer["clock"]["received_at"] = _now()
-    except (OSError, http.client.HTTPException, ValueError):
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        _log(config, f"{payload.get('hook_event_name')}: private check failed ({type(exc).__name__})")
         return None
     finally:
         if not borrowed and connection is not None:
@@ -952,7 +1008,38 @@ def _save_record_cursor(
         else (answer.get("through") if isinstance(answer, dict) and not answer.get("refused") else None)
     )
     if type(target) is int and target > record["start"]:
-        cursor.save(target, directory=record_page.directory_at(target) if record_page is not None else None)
+        if record_page is not None and record_page.tracks_openers:
+            cursor.save(target, directory=record_page.directory_at(target), openers=record_page.openers_at(target))
+        else:
+            cursor.save(target, directory=record_page.directory_at(target) if record_page is not None else None)
+
+
+def _flush_post_loop(config, item: Path, kept: dict[str, Any], session: str | None, compact, left: float) -> int | None:
+    """Drain one spooled item across advancing multi-page record tails within ``left`` seconds."""
+    deadline = time.monotonic() + max(0.0, left)
+    while True:
+        remaining_budget = deadline - time.monotonic()
+        if remaining_budget <= 0:
+            return None
+        with _bound_spool(item):
+            answer = _post(config, kept, min(remaining_budget, 30.0))
+        if not item.exists():
+            return 0
+        if answer is None:
+            return None
+        prior_record = kept.get("record")
+        pending = _flush_record_pending(config, item, kept, answer)
+        if answer.get("retry"):
+            return None
+        if pending:
+            remaining_record = _unacknowledged_record(prior_record, answer)
+            if remaining_record is not None and remaining_record != prior_record and deadline - time.monotonic() > 1.0:
+                kept = {**kept, "record": remaining_record}
+                continue
+            return None
+        _ack_compaction(config, session, compact, answer)
+        item.unlink(missing_ok=True)
+        return int(not answer.get("refused"))
 
 
 def _flush_item(config, item: Path, left: float) -> int | None:
@@ -971,28 +1058,25 @@ def _flush_item(config, item: Path, left: float) -> int | None:
     compact = compaction_marker(config, session) if session is not None else None
     if compact is not None:
         kept.update(compacted_at=compact["at"], compaction_seq=compact["ordinal"], compaction_epoch=compact["epoch"])
-    require_private_check = config["host"] != "hermes" and _private_rules(config)
-    if require_private_check:
+    if config["host"] != "hermes" and _private_rules(config):
         state = _private_check(config, kept, min(left, 10.0))
         if state is None:
             return None
+        prior_kept = kept
         kept, state = eligible_body(kept, state, config["host"], historical=True)
         if state["capture_blocked"] or state["recall_blocked"]:
             item.unlink(missing_ok=True)
             _log(config, f"flush: dropped one kept hook under private mode {state.get('mode')}")
             return 0
         if state.get("mode") == "full":
+            _retain_or_drop_spool(config, item, kept, state)
             _log(config, "flush: deferred pre-private kept hook while full private mode is active")
             return None
-    with _bound_spool(item):
-        answer = _post(config, kept, min(left, 30.0))
-    if not item.exists():
-        return 0
-    if answer is None or _flush_record_pending(config, item, kept, answer) or answer.get("retry"):
-        return None
-    _ack_compaction(config, session, compact, answer)
-    item.unlink(missing_ok=True)
-    return int(not answer.get("refused"))
+        if kept != prior_kept or state.get("record_only_scrubbed"):
+            _retain_or_drop_spool(config, item, kept, state)
+            if not item.exists():
+                return 0
+    return _flush_post_loop(config, item, kept, session, compact, left)
 
 
 def _start_flush(config: dict[str, Any]) -> None:

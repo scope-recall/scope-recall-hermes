@@ -9,25 +9,36 @@ from __future__ import annotations
 import json
 import os
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime
 from pathlib import Path
 
 from ...contracts import ContractError
+from ...core.backup_primitives import atomic_write
 from ...core.failure_policy import capture_retryable
 from ...core.file_lock import advisory_file_lock
 from ...core.inbox_rules import deferral, deferred_until, given_up, replayable
-from . import transcript
+from ..shared_entries import is_untrusted_sessions_root
+from . import transcript, transcript_parsers
 from .config import CONFIG_FILENAME, CodexInstallationConfig, SharedClientConfig, load_codex_config, shared_clients
 from .handler import CodexHookHandler
 from .ledger_state import AuthorizationStateError, checkpoint, database_lifetime, local_authorized_at, save_checkpoint
-from .record_reader import RecordLines
+from .record_reader import _RECORD_CAPTURE_MIN_S, RecordLines
 
 
 def _records(config: SharedClientConfig):
-    """Enumerate only record locations belonging to the installed entry's declared home."""
+    """Enumerate only record locations belonging to the installed entry's declared home or trusted sessions root."""
     if config.host == "codex":
-        yield from (config.home / "sessions").glob("*/*/*/rollout-*.jsonl")
+        root = config.trusted_sessions_root
+        if is_untrusted_sessions_root(root) or not root.is_dir():
+            return
+        resolved_root = root.resolve()
+        for path in root.glob("*/*/*/rollout-*.jsonl"):
+            try:
+                if path.is_file() and path.resolve().is_relative_to(resolved_root):
+                    yield path
+            except OSError:
+                continue
     elif config.host in ("claude-code", "workbuddy"):
         yield from (config.home / "projects").glob("*/*.jsonl")
 
@@ -42,14 +53,11 @@ def _session(config: CodexInstallationConfig | SharedClientConfig, path: Path) -
     if isinstance(config, SharedClientConfig) and config.host == "workbuddy":
         session = transcript.workbuddy_session(path)
         return (session, str(config.home)) if session is not None else None
-    try:
-        with path.open("rb") as stream:
-            row = json.loads(stream.readline(65537))
-        payload = row.get("payload", {})
-        if row.get("type") == "session_meta" and type(payload.get("id")) is str:
+    found = transcript_parsers._codex_session_meta(str(path))
+    if found is not None:
+        payload = found[1]
+        if type(payload.get("id")) is str:
             return payload["id"], str(payload.get("cwd") or getattr(config, "home", config.data_directory))
-    except (OSError, ValueError, AttributeError):
-        pass
     return None
 
 
@@ -69,7 +77,9 @@ def _reconcile(
         saved = value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         pass
-    if saved.get("size") == record.stat().st_size and cursor.load() == record.stat().st_size:
+    is_codex = host == "codex"
+    saved_offset, saved_directory, saved_openers = cursor.snapshot(require_openers_tracked=is_codex)
+    if saved.get("size") == record.stat().st_size and saved_offset == record.stat().st_size:
         return "completed"
     previous = saved.get("last_error_code")
     if not replayable(previous, datetime.now(UTC)):
@@ -83,9 +93,19 @@ def _reconcile(
         if audience is None:
             return "stopped"
         hook.bind_project_root({"cwd": cwd}, audience)
-        start = cursor.load()
+        start = saved_offset
+        remaining = deadline - hook.clock.monotonic()
+        if remaining < _RECORD_CAPTURE_MIN_S:
+            return "ready"
+        read_seconds = max(0.0, min(remaining * 0.5, remaining - _RECORD_CAPTURE_MIN_S))
         page = transcript.read(
-            record, start, rows=transcript.PARSERS[host], directory=cursor.directory(), session_id=session
+            record,
+            start,
+            rows=transcript.PARSERS[host],
+            directory=saved_directory,
+            session_id=session,
+            openers=saved_openers if is_codex else None,
+            max_seconds=read_seconds,
         )
         lines = page
         # Installation authorizes future capture, not automatic import of history from before attachment.
@@ -100,16 +120,30 @@ def _reconcile(
             for end, entry in lines
         ]
         remote = RecordLines(start, lines)
-        hook.record_reader.read(
-            session, audience, {"transcript_path": str(record)}, deadline, remote=remote, local_record_path=record
-        )
+        hook.record_reader.read(session, audience, {"transcript_path": str(record)}, deadline, remote=remote)
         through = remote.through if remote.through is not None else start
-        cursor.save(through, directory=page.directory_at(through))
-        code = hook.diagnostics.capture_error_detail
+        cursor.save(
+            through,
+            directory=page.directory_at(through),
+            openers=page.openers_at(through) if page.tracks_openers else None,
+        )
+        code = (
+            hook.diagnostics.capture_error_detail
+            or hook.diagnostics.capture_error_code
+            or ("STORAGE_UNAVAILABLE" if hook.diagnostics.capture_error_type else None)
+        )
         done = through == record.stat().st_size
         state = "completed" if done else "ready"
-        stored_code = None
-        if not done and code:
+        stored_code = previous if (through == start and not remote.stopped_on_error and not done) else None
+        advanced_lines = sum(1 for end, _ in lines if start < end <= through)
+        progressed = through > start and (
+            advanced_lines > 1
+            or any(
+                key in {"inserted", "duplicate", "queued", "rejected", "conflict", "cancelled"}
+                for key in remote.outcomes
+            )
+        )
+        if not done and remote.stopped_on_error and code and not (code == "DEADLINE_EXCEEDED" and progressed):
             stored_code = (
                 code
                 if not capture_retryable(code)
@@ -232,21 +266,27 @@ def retry_given_up(binding, *, limit: int, dry_run: bool, include_terminal: bool
     count = 0
     reopened = 0
     for home in roots:
-        for path in (home / "scope-recall/transcripts").glob("*.json"):
-            if count >= limit:
-                return {"given_up": count, "reopened": reopened}
-            try:
-                saved = json.loads(path.read_text(encoding="utf-8"))
-                code = saved.get("last_error_code")
-                if not (given_up(code) or code == "ACCESS_DENIED" or (include_terminal and code is not None)):
-                    continue
-                count += 1
+        try:
+            with ExitStack() as stack:
                 if not dry_run:
-                    saved["last_error_code"] = None
-                    pending = path.with_name(f"{path.stem}.{os.getpid()}.retry.tmp")
-                    pending.write_text(json.dumps(saved), encoding="utf-8")
-                    pending.replace(path)
-                    reopened += 1
-            except (OSError, ValueError):
-                continue
+                    stack.enter_context(
+                        advisory_file_lock(home / "scope-recall" / "transcript-replay.lock", timeout_seconds=2.0)
+                    )
+                for path in (home / "scope-recall/transcripts").glob("*.json"):
+                    if count >= limit:
+                        return {"given_up": count, "reopened": reopened}
+                    try:
+                        saved = json.loads(path.read_text(encoding="utf-8"))
+                        code = saved.get("last_error_code")
+                        if not (given_up(code) or code == "ACCESS_DENIED" or (include_terminal and code is not None)):
+                            continue
+                        count += 1
+                        if not dry_run:
+                            saved["last_error_code"] = None
+                            atomic_write(path, json.dumps(saved).encode("utf-8"))
+                            reopened += 1
+                    except (OSError, ValueError):
+                        continue
+        except (OSError, TimeoutError):
+            continue
     return {"given_up": count, "reopened": reopened}

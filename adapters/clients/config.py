@@ -225,6 +225,16 @@ class SharedClientConfig:
         return self.manifest.entry_name
 
     @property
+    def sessions_root(self) -> Path | None:
+        """Operator-declared Codex sessions directory when separate from ``home``."""
+        return self.manifest.sessions_root
+
+    @property
+    def trusted_sessions_root(self) -> Path:
+        """Trusted Codex sessions directory: explicit manifest override or ``home / 'sessions'``."""
+        return self.manifest.sessions_root or (self.home / "sessions")
+
+    @property
     def runtime_config_path(self) -> Path:
         """The entry's own runtime config beside its pointer; the store's directory holds the worker's."""
         return attachment_path(self.home).parent / RUNTIME_CONFIG_FILENAME

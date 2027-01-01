@@ -45,7 +45,7 @@ def test_advertised_tools_have_typed_parameters_and_preserve_nullable_inputs(ins
                 ).is_valid(value), (listed.name, name, value)
 
 
-@pytest.mark.parametrize("name", ["as_of", "focus_refs", "request_id"])
+@pytest.mark.parametrize("name", ["as_of", "since", "until", "focus_refs", "request_id"])
 @pytest.mark.parametrize("value", [None, "value", []])
 def test_nullable_parameter_contract_is_not_rewritten(installed, name, value):
     config, core, _clock, project = installed

@@ -66,6 +66,46 @@ EVALUABLE_LIFECYCLE_STATES = frozenset({"pending_evaluation", "waiting_evidence"
 
 #: Fixed sanitized retry refusal for a failed evaluation that no longer answers the candidate's current question.
 STALE_QUESTION_REASON = "candidate_question_stale"
+#: SQL literal list of unanswerable reasons recorded synchronously by ``_record_unanswerable`` (``work_id IS NULL``).
+SYNCHRONOUS_UNANSWERABLE_REASONS_SQL = (
+    "'repeat_without_restatement','value_not_in_evidence','no_authoritative_evidence','no_derivation_root'"
+)
+#: SQL literal list of ``waiting_evidence`` reasons whose recorded evaluation stays quiet until new evidence,
+#: suppression release, restore, or origin correction arrives.
+QUIET_WAITING_REASONS_SQL = (
+    f"{SYNCHRONOUS_UNANSWERABLE_REASONS_SQL},'insufficient_evidence','evaluated_waiting_evidence'"
+)
+
+
+def wake_waiting_candidates_for_source(
+    conn,
+    source_ref: str,
+    *,
+    now: str,
+    reason: str,
+    source_revision: int | None = None,
+) -> None:
+    """Re-open quiet waiting candidates referencing ``source_ref`` (optionally at ``source_revision``)."""
+    rev_clause = " AND source_revision=?" if source_revision is not None else ""
+    rev_params = (source_revision,) if source_revision is not None else ()
+    conn.execute(
+        f"""UPDATE candidate_lifecycle
+           SET updated_at=?,
+               reason=CASE WHEN reason IN ({QUIET_WAITING_REASONS_SQL}) THEN ? ELSE reason END
+           WHERE processing_state='waiting_evidence'
+             AND (
+                 (candidate_ref,candidate_revision) IN (
+                     SELECT candidate_ref,candidate_revision FROM candidate_evidence
+                     WHERE source_ref=?{rev_clause}
+                 )
+                 OR (candidate_ref,candidate_revision) IN (
+                     SELECT object_ref,object_revision FROM evidence_links
+                     WHERE object_kind='claim' AND source_ref=?{rev_clause}
+                 )
+             )""",
+        (now, reason, source_ref, *rev_params, source_ref, *rev_params),
+    )
+
 
 #: One lifecycle row joined to its claim head and current version.  Every
 #: reader that must decide whether a candidate is still judgeable selects these
@@ -390,7 +430,14 @@ class CandidateTables:
         count, _latest, judged = self._attempt_history(ref, excluding=excluding)
         return count, judged
 
-    def _restated_in_unjudged(self, payload, refs, judged: frozenset[tuple[str, int]]) -> bool:
+    def _restated_in_unjudged(
+        self,
+        payload,
+        refs,
+        judged: frozenset[tuple[str, int]],
+        *,
+        loaded_sources: dict[tuple[str, int], object] | None = None,
+    ) -> bool:
         """Whether first-hand testimony no earlier verdict saw restates the candidate.
 
         A new human source can change the question while an unjudged tool or agent
@@ -401,7 +448,10 @@ class CandidateTables:
         for ref, revision in refs:
             if (ref, revision) in judged:
                 continue
-            source = self._tx.source(ref, revision)
+            if loaded_sources is not None and (ref, revision) in loaded_sources:
+                source = loaded_sources[(ref, revision)]
+            else:
+                source = self._tx.source(ref, revision)
             if source is not None:
                 text = evidence_text(source)
                 if is_first_hand(text.origin):
@@ -741,7 +791,9 @@ __all__ = [
     "HEAD_COLUMNS",
     "HEAD_JOINS",
     "JUDGEABLE_STATES",
+    "QUIET_WAITING_REASONS_SQL",
     "STALE_QUESTION_REASON",
+    "SYNCHRONOUS_UNANSWERABLE_REASONS_SQL",
     "CandidateTables",
     "auto_evaluable_sql",
     "current_question_sql",
@@ -760,4 +812,5 @@ __all__ = [
     "snapshot",
     "stamp",
     "utc",
+    "wake_waiting_candidates_for_source",
 ]

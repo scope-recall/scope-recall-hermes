@@ -54,7 +54,13 @@ from scope_recall.adapters.hermes.shared_entries import (
     write_shared_payload,
 )
 from scope_recall.adapters.host_identity import HermesRuntimeScope, resolve_runtime_audience
-from scope_recall.adapters.shared_entries import check_attachment_target, may_inspect_entry_home
+from scope_recall.adapters.shared_entries import (
+    check_attachment_target,
+    check_sessions_root_boundary,
+    may_inspect_entry_home,
+    validated_sessions_root_input,
+    with_sessions_root,
+)
 from scope_recall.contracts import (
     HOOK_CLIENT_HOSTS,
     READ_ONLY_CLIENT_HOSTS,
@@ -270,8 +276,11 @@ def _refuse_misfit(
     grants_from: Path | InstallationManifest | Callable | None,
     grants_like: tuple[str, ...],
     capture_like: str | None,
+    sessions_root: Path | None = None,
 ) -> None:
     """Reject incompatible host and grant options or a home that still holds its own store."""
+    if sessions_root is not None and host != "codex":
+        raise SharedStoreError("--sessions-root is only supported for --host codex")
     if host == "hermes":
         if grants_like or capture_like:
             raise SharedStoreError(
@@ -360,10 +369,33 @@ def _check_implicit_home(root: Path, target: dict) -> None:
         raise SharedStoreError("home is already attached to another entry or shared store")
 
 
-def _attachment_target(host, home, entry_id, display_name, now, python) -> dict[str, Any]:
+_KEEP_SESSIONS_ROOT = object()
+
+
+def _attachment_target(
+    host, home, entry_id, display_name, now, python, sessions_root: Any = _KEEP_SESSIONS_ROOT
+) -> dict[str, Any]:
     return dict(
-        host=host, home=home, entry_id=entry_id, display_name=display_name, attached_at=now, python_executable=python
+        host=host,
+        home=home,
+        entry_id=entry_id,
+        display_name=display_name,
+        attached_at=now,
+        python_executable=python,
+        sessions_root=sessions_root,
     )
+
+
+def _apply_target_sessions_root(record: dict[str, Any], sessions_root: Any) -> dict[str, Any]:
+    if sessions_root is _KEEP_SESSIONS_ROOT:
+        return record
+    return with_sessions_root(record, sessions_root)
+
+
+def _reattach_record(payload: dict[str, Any], target: dict[str, Any]) -> dict[str, Any] | None:
+    base_target = {key: value for key, value in target.items() if key != "sessions_root"}
+    found = attached_again(payload, **base_target)
+    return _apply_target_sessions_root(found, target["sessions_root"]) if found is not None else None
 
 
 def _client_attachment_record(payload, target, like, capture):
@@ -371,12 +403,14 @@ def _client_attachment_record(payload, target, like, capture):
     allowed, writable, owner = _client_grants(
         payload, target["home"], target["entry_id"], like, capture, read_only=target["host"] in READ_ONLY_CLIENT_HOSTS
     )
-    return client_entry_record(
-        **target,
+    base = {key: value for key, value in target.items() if key != "sessions_root"}
+    record = client_entry_record(
+        **base,
         allowed_scope_ids=sorted(allowed),
         writable_scope_ids=sorted(writable),
         capture_scope_id=owner,
     )
+    return _apply_target_sessions_root(record, target["sessions_root"])
 
 
 def _implicit_client(host, grants_like, capture_like) -> bool:
@@ -390,11 +424,18 @@ def _has_attached_entries(payload) -> bool:
 def _grant_preview(root, target, runtime_config_from):
     """Review one source without opening either command write lock."""
     host, home, entry_id = target["host"], target["home"], target["entry_id"]
-    _refuse_misfit(host, home, None, (), None)
+    sessions = target["sessions_root"]
+    sessions_path = Path(sessions) if type(sessions) is str else None
+    _refuse_misfit(host, home, None, (), None, sessions_path)
     payload = read_shared_payload(root)
     _check_implicit_home(root, target)
     check_attachment_target(root, payload, home=home, entry_id=entry_id, host=host)
-    if attached_again(payload, **target) is not None or not _has_attached_entries(payload):
+    if sessions_path is not None:
+        check_sessions_root_boundary(
+            sessions_path, store=root, home=home, entries=payload["entries"], entry_id=entry_id
+        )
+    base_target = {key: value for key, value in target.items() if key != "sessions_root"}
+    if attached_again(payload, **base_target) is not None or not _has_attached_entries(payload):
         # First attachment and re-entry are writes, rechecked under both locks.
         return None
     read_only = host in READ_ONLY_CLIENT_HOSTS
@@ -426,6 +467,8 @@ def _grant_preview(root, target, runtime_config_from):
         args.extend(["--capture-like", capture])
     if target["python_executable"] is not None:
         args.extend(["--python", target["python_executable"]])
+    if sessions is not _KEEP_SESSIONS_ROOT:
+        args.extend(["--sessions-root", "" if sessions is None else str(sessions)])
     if runtime_config_from is not None:
         args.extend(["--runtime-config-from", str(runtime_config_from)])
     return {"status": "review_grants", "donor": donor, "command": command_text(args), "arguments": args}
@@ -452,6 +495,82 @@ def attach(
     return _attach_locked(root, target, grants_from, runtime_config_from, grants_like, capture_like)
 
 
+def configure_sessions_root(
+    *, instance_root: Path, sessions_root: Path | None, now: str | None = None
+) -> dict[str, Any]:
+    """Set or clear an attached Codex entry's trusted sessions_root under both write locks."""
+    now = now or _now()
+    resolved = validated_sessions_root_input(sessions_root) if sessions_root is not None else None
+    with _attached_home(instance_root, f"sessions-root --instance-root {instance_root}", now) as attachment:
+        if attachment.host != "codex":
+            raise SharedStoreError("--sessions-root is only supported for --host codex")
+        root = attachment.root
+        payload = read_shared_payload(root)
+        record = next((entry for entry in payload["entries"] if entry["entry_id"] == attachment.entry_id), None)
+        if record is None or record.get("detached_at"):
+            raise SharedStoreError("the shared store has no attached record of this entry")
+        updated = with_sessions_root(record, resolved)
+        if resolved is not None:
+            check_sessions_root_boundary(
+                resolved, store=root, home=instance_root, entries=payload["entries"], entry_id=attachment.entry_id
+            )
+        run = Run(root, f"sessions-root-{attachment.entry_id}", now)
+        run.keep(root / MANIFEST_FILENAME, "store")
+        view = attach_shared_record(root, updated, now=now)
+        result = {
+            "status": "updated",
+            "root": str(root),
+            "entry_id": view.entry_id,
+            "home": str(instance_root),
+            "sessions_root": str(view.sessions_root) if view.sessions_root is not None else None,
+        }
+        result["receipt"] = run.receipt(result)
+        return result
+
+
+def _resolve_attach_source_and_record(
+    root: Path,
+    payload: dict[str, Any],
+    target: dict[str, Any],
+    grants_from: Path | InstallationManifest | Callable | None,
+    grants_like: tuple[str, ...],
+    capture_like: str | None,
+    *,
+    review: bool,
+):
+    """Resolve the attachment record, optional Hermes source manifest, and operator notes under lock."""
+    host, instance_root, entry_id = target["host"], target["home"], target["entry_id"]
+    display_name, now = target["display_name"], target["attached_at"]
+    source, notes = None, []
+    record = _reattach_record(payload, target)
+    if review:
+        _check_implicit_home(root, target)
+        if record is None and _has_attached_entries(payload):
+            raise SharedStoreError("the store gained an entry; run attach again or choose explicit --grants-like")
+    if record is not None:
+        if grants_from is not None or grants_like or capture_like:
+            notes.append(
+                f"grants_kept: {entry_id} is attached from this home already and keeps the grants it holds; "
+                "the grant options given are not used (scope-recall grants changes grants)"
+            )
+        return source, record, notes
+    if host == "hermes":
+        if callable(grants_from):
+            source = grants_from(instance_root, payload)
+        elif isinstance(grants_from, InstallationManifest):
+            source = grants_from
+            if source.hermes_home.resolve() != instance_root.resolve():
+                raise SharedStoreError("grant manifest belongs to another home")
+        else:
+            source = (
+                load_archived_installation(grants_from, instance_root)
+                if grants_from is not None
+                else fresh_installation(instance_root, payload)
+            )
+        return source, shared_entry_record(source, entry_id=entry_id, display_name=display_name, attached_at=now), notes
+    return None, _client_attachment_record(payload, target, grants_like, capture_like), notes
+
+
 def _attach_locked(
     root: Path,
     target: dict[str, Any],
@@ -465,43 +584,24 @@ def _attach_locked(
     """Apply an attachment, rechecking the CLI's implicit decision under both locks."""
     host, instance_root, entry_id = target["host"], target["home"], target["entry_id"]
     display_name, now, python = target["display_name"], target["attached_at"], target["python_executable"]
+    sessions = target["sessions_root"]
+    sessions_path = Path(sessions) if type(sessions) is str else None
     shape = f"attach --host {host} --entry {entry_id}"
-    _refuse_misfit(host, instance_root, grants_from, grants_like, capture_like)
+    _refuse_misfit(host, instance_root, grants_from, grants_like, capture_like, sessions_path)
     # The entry's grants are taken from this manifest and checked against it, the manifest is written over and the
     # home's pointer written: no other command writes the store or points the home elsewhere in between.
     with home_lock(instance_root, shape, now), store_lock(root, shape, now):
-        _refuse_misfit(host, instance_root, grants_from, grants_like, capture_like)
+        _refuse_misfit(host, instance_root, grants_from, grants_like, capture_like, sessions_path)
         payload = read_shared_payload(root)
-        source, notes = None, []
         # A home attached as the entry already keeps the grants the entry holds, and takes none of the options.
         check_attachment_target(root, payload, home=instance_root, entry_id=entry_id, host=host)
-        record = attached_again(payload, **target)
-        if review:
-            _check_implicit_home(root, target)
-            if record is None and _has_attached_entries(payload):
-                raise SharedStoreError("the store gained an entry; run attach again or choose explicit --grants-like")
-        if record is not None:
-            if grants_from is not None or grants_like or capture_like:
-                notes.append(
-                    f"grants_kept: {entry_id} is attached from this home already and keeps the grants it holds; "
-                    "the grant options given are not used (scope-recall grants changes grants)"
-                )
-        elif host == "hermes":
-            if callable(grants_from):
-                source = grants_from(instance_root, payload)
-            elif isinstance(grants_from, InstallationManifest):
-                source = grants_from
-                if source.hermes_home.resolve() != instance_root.resolve():
-                    raise SharedStoreError("grant manifest belongs to another home")
-            else:
-                source = (
-                    load_archived_installation(grants_from, instance_root)
-                    if grants_from is not None
-                    else fresh_installation(instance_root, payload)
-                )
-            record = shared_entry_record(source, entry_id=entry_id, display_name=display_name, attached_at=now)
-        else:
-            record = _client_attachment_record(payload, target, grants_like, capture_like)
+        if sessions_path is not None:
+            check_sessions_root_boundary(
+                sessions_path, store=root, home=instance_root, entries=payload["entries"], entry_id=entry_id
+            )
+        source, record, notes = _resolve_attach_source_and_record(
+            root, payload, target, grants_from, grants_like, capture_like, review=review
+        )
         scopes = frozenset(record["scope_ids"])
         union = frozenset(payload["scope_ids"]) | scopes
         worker_path = root / RUNTIME_CONFIG_FILENAME
@@ -535,6 +635,7 @@ def _attach_locked(
             "entry_id": view.entry_id,
             "display_name": view.entry_name,
             "home": str(instance_root),
+            **({"sessions_root": str(view.sessions_root)} if view.sessions_root is not None else {}),
             "entry_scopes": len(scopes),
             "store_scopes": len(union),
             "new_scopes": len(union) - len(payload["scope_ids"]),
@@ -970,6 +1071,7 @@ def entries(*, root: Path, now: str | None = None) -> dict[str, Any]:
                 "display_name": record["display_name"],
                 "host": record["host"],
                 "home": record["home"],
+                **({"sessions_root": record["sessions_root"]} if record.get("sessions_root") else {}),
                 "attached_at": record.get("attached_at"),
                 "detached_at": record.get("detached_at"),
                 "pointer_present": here,
@@ -1022,25 +1124,35 @@ def _attach_cli(args):
     root = _absolute(args.root, "root")
     routes = _absolute(args.runtime_config_from, "runtime_config_from") if args.runtime_config_from else None
     python = _absolute(args.python, "python") if args.python else None
+    if args.sessions_root is None:
+        sessions: Any = _KEEP_SESSIONS_ROOT
+    elif args.sessions_root == "":
+        sessions = None
+    elif args.host != "codex":
+        raise SharedStoreError("--sessions-root is only supported for --host codex")
+    else:
+        sessions = str(validated_sessions_root_input(args.sessions_root))
+    target = _attachment_target(
+        args.host,
+        home,
+        args.entry,
+        args.display_name,
+        _now(),
+        str(python) if python else None,
+        sessions,
+    )
     if source is None and _implicit_client(args.host, like, args.capture_like):
-        target = _attachment_target(
-            args.host, home, args.entry, args.display_name, _now(), str(python) if python else None
-        )
         preview = _grant_preview(root, target, routes)
         if preview is not None:
             return preview
         return _attach_locked(root, target, None, routes, (), None, review=True)
-    return attach(
-        host=args.host,
-        instance_root=home,
-        root=root,
-        entry_id=args.entry,
-        display_name=args.display_name,
-        grants_from=source,
-        runtime_config_from=routes,
-        python_executable=python,
-        grants_like=() if args.remote_profile is not None else like,
-        capture_like=None if args.remote_profile is not None else args.capture_like,
+    return _attach_locked(
+        root,
+        target,
+        source,
+        routes,
+        () if args.remote_profile is not None else like,
+        None if args.remote_profile is not None else args.capture_like,
     )
 
 
@@ -1075,6 +1187,10 @@ def main(argv: list[str]) -> int:
     )
     join.add_argument("--runtime-config-from", help="the runtime-config.json with this entry's model routes")
     join.add_argument("--python", help="the interpreter this home's host runs, recorded for the operator")
+    join.add_argument(
+        "--sessions-root",
+        help="Codex only: trusted host sessions directory when --instance-root is separate from CODEX_HOME",
+    )
     leave = sub.add_parser("detach", help="stop a home being an entry; its memories stay in the store")
     leave.add_argument("--instance-root", required=True)
     grant = sub.add_parser("grants", help="show an attached entry's grants, or change them from an edited copy")

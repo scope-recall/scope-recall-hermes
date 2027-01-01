@@ -9,6 +9,7 @@ together, because ``begin_model_attempt`` will only accept the three in step.
 from __future__ import annotations
 
 from ..contracts import ContractError
+from .candidate_debounce import parse_stamp
 from .candidate_lifecycle import (
     MAX_CANDIDATE_EVIDENCE,
     CandidateEvaluationSnapshot,
@@ -160,9 +161,41 @@ class CandidateEvaluations(CandidateTables):
                         *work.lease, now=now, error_code="candidate_slowed", seconds=delay
                     )
             return None
-        return self.complete(
-            evaluation.evaluation_id, work, now=now, state=answer[0], reason=answer[1], result_digest=None
+        evaluated_at = (
+            self._clamped_waiting_evaluated_at(evaluation.evaluation_id, candidate.ref, candidate.revision, now)
+            if answer[0] == "waiting_evidence"
+            else now
         )
+        return self.complete(
+            evaluation.evaluation_id,
+            work,
+            now=now,
+            state=answer[0],
+            reason=answer[1],
+            result_digest=None,
+            evaluated_at=evaluated_at,
+        )
+
+    def _clamped_waiting_evaluated_at(self, evaluation_id: int, ref: str | None, revision: int | None, now: str) -> str:
+        """Keep ``last_evaluated_at`` behind evidence that arrived after this evaluation was queued."""
+        ev_row = (
+            self._read()
+            .execute(
+                "SELECT candidate_ref,candidate_revision,created_at FROM candidate_evaluations WHERE evaluation_id=?",
+                (evaluation_id,),
+            )
+            .fetchone()
+        )
+        if ev_row is None:
+            return now
+        target_ref = ev_row["candidate_ref"] if ref is None else ref
+        target_rev = int(ev_row["candidate_revision"]) if revision is None else revision
+        lc_row = self._lifecycle_row(target_ref, target_rev)
+        ev_time = parse_stamp(ev_row["created_at"])
+        lc_time = parse_stamp(lc_row["last_evidence_at"]) if lc_row is not None else None
+        if ev_time is not None and lc_time is not None and lc_time > ev_time:
+            return str(ev_row["created_at"])
+        return now
 
     def begin_model_attempt(self, evaluation_id: int, work_id: int, lease_token: int, owner: str, *, now: str) -> bool:
         """Claim the single model attempt; False when the lease or the evaluation has moved."""
@@ -253,15 +286,37 @@ class CandidateEvaluations(CandidateTables):
             self._move_for(evaluation_id, "waiting_evidence", "evaluation_failed", now=now, evaluated_at=now)
         return mutation
 
-    def complete(self, evaluation_id: int, work, *, now: str, state: str, reason: str, result_digest: str):
+    def complete(
+        self,
+        evaluation_id: int,
+        work,
+        *,
+        now: str,
+        state: str,
+        reason: str,
+        result_digest: str,
+        evaluated_at: str | None = None,
+    ):
         if state not in {"resolved", "waiting_evidence", "archived"}:
             raise ContractError("INPUT_INVALID", "candidate_completion")
         mutation = self._tx.work.complete(work.work_id, work.lease_token, work.lease_owner, now=now)
         if mutation.disposition == "stale":
             return mutation
         self._close_evaluation(evaluation_id, state, reason, now, result_digest=result_digest)
+        effective_evaluated_at = evaluated_at
+        if effective_evaluated_at is None:
+            effective_evaluated_at = (
+                self._clamped_waiting_evaluated_at(evaluation_id, None, None, now)
+                if state == "waiting_evidence"
+                else now
+            )
         self._move_for(
-            evaluation_id, state, reason, now=now, evaluated_at=now, dormant_at=now if state == "archived" else None
+            evaluation_id,
+            state,
+            reason,
+            now=now,
+            evaluated_at=effective_evaluated_at,
+            dormant_at=now if state == "archived" else None,
         )
         return mutation
 

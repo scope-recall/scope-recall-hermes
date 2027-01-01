@@ -566,23 +566,25 @@ class _LeasedTruthConnection(sqlite3.Connection):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._truth_writer_lease: TruthWriterLease | None = None
+        self._sqlite_closed: bool = False
+        self._close_lock = threading.Lock()
 
     def close(self) -> None:
-        try:
-            super().close()
-        except BaseException:
-            raise
-        lease = self._truth_writer_lease
-        if lease is None:
-            return
-        try:
-            lease.release()
-        except BaseException:
-            if lease.acquired:
+        with self._close_lock:
+            if not self._sqlite_closed:
+                super().close()
+                self._sqlite_closed = True
+            lease = self._truth_writer_lease
+            if lease is None:
+                return
+            try:
+                lease.release()
+            except BaseException:
+                if lease.acquired:
+                    raise
+                self._truth_writer_lease = None
                 raise
             self._truth_writer_lease = None
-            raise
-        self._truth_writer_lease = None
 
 
 def _truth_database_target(path: str | Path, mode: str) -> tuple[str | Path, bool, TruthWriterLease | None]:

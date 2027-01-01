@@ -115,6 +115,8 @@ class InstallationManifest:
     agent_identity: str | None = None
     #: Explicit local approval only; a legacy missing value never enrolls a runtime caller.
     local_account_id: str | None = None
+    #: Optional operator-declared Codex sessions directory when the entry home differs from CODEX_HOME.
+    sessions_root: Path | None = None
 
     def to_binding(self) -> InstanceBinding:
         return InstanceBinding(

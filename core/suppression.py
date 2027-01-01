@@ -6,6 +6,7 @@ import json
 from dataclasses import replace
 
 from ..contracts import ContractError
+from .candidate_tables import wake_waiting_candidates_for_source
 from .delete_storage import OBJECT_TABLES, group_digest
 
 
@@ -39,6 +40,7 @@ def release(tx, targets, *, now):
                 conn.execute(
                     "UPDATE source_group_blocks SET suppressed=0 WHERE group_sha256=? AND read_blocked=0", (digest,)
                 )
+            wake_waiting_candidates_for_source(conn, target.ref, now=now, reason="suppression_released")
     conn.execute("UPDATE instance_meta SET memory_epoch=memory_epoch+1 WHERE singleton=1")
     resume_candidates(tx, now=now)
 
@@ -142,4 +144,7 @@ def renew_observation_head(tx, ref):
     conn.execute(
         ("UPDATE object_blocks SET read_blocked=0,suppressed=0 WHERE object_kind='claim' AND object_ref=?"), (ref,)
     )
+    from . import lexical_index
+
+    lexical_index.index_claim(conn, ref)
     return True

@@ -113,9 +113,6 @@
   "core/worker_outcomes.py": {
    "reportAttributeAccessIssue": 1
   },
-  "core/worker_projection.py": {
-   "reportArgumentType": 1
-  },
   "distribution/hermes/__init__.py": {
    "reportCallIssue": 1
   },
@@ -243,7 +240,6 @@
    "E501": 2,
    "PLR0913": {
     "CodexMCPServer.entity": 9,
-    "CodexMCPServer.recall": 9,
     "CodexMCPServer.revise": 9,
     "CodexMCPServer.trace": 10
    }
@@ -318,9 +314,6 @@
   "core/candidate_debounce.py": {
    "UP017": 1
   },
-  "core/candidate_intake.py": {
-   "E501": 1
-  },
   "core/candidate_sweeps.py": {
    "E501": 3
   },
@@ -385,7 +378,6 @@
   },
   "core/recall_scope.py": {
    "B905": 1,
-   "UP017": 1,
    "UP035": 1
   },
   "core/reference_storage.py": {
@@ -437,7 +429,7 @@
    "BLE001": 1
   },
   "core/work_storage.py": {
-   "E501": 6,
+   "E501": 5,
    "UP017": 2
   },
   "core/worker.py": {
@@ -458,7 +450,7 @@
    },
    "PLR0911": {
     "_purge_layers": 15,
-    "process_embed": 13
+    "process_embed": 11
    },
    "PLR0912": {
     "_purge_layers": 19
@@ -607,10 +599,6 @@
    "BLE001": 2,
    "UP017": 1,
    "UP037": 1
-  },
-  "runtime/vector_retention.py": {
-   "UP017": 1,
-   "UP035": 1
   },
   "runtime/worker_entry.py": {
    "BLE001": 2

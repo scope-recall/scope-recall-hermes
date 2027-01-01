@@ -210,7 +210,7 @@ def atomic_write(
                 os.close(descriptor)
     finally:
         if owned is not None:
-            with suppress(FileNotFoundError):
+            with suppress(FileNotFoundError, PermissionError):
                 if os.path.samestat(owned, io_temp.lstat()):
                     io_temp.unlink()
 
@@ -268,6 +268,10 @@ def readonly_sqlite(
     )
     try:
         yield conn
+    except sqlite3.DatabaseError as exc:
+        if stamp is not None and (_sqlite_sidecars_present(path) or _sqlite_header_stamp(path) != stamp):
+            raise _ClosedWalChangedError("SQLite database changed while reading closed WAL snapshot") from exc
+        raise
     finally:
         conn.close()
     if stamp is not None and (_sqlite_sidecars_present(path) or _sqlite_header_stamp(path) != stamp):
@@ -379,6 +383,16 @@ def _copy_verified_sqlite(
             writer.close()
 
 
+def _unlink_sqlite_files(path: Path) -> None:
+    """Best-effort removal of a newly created backup destination and any SQLite sidecars."""
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        target = Path(f"{path}{suffix}")
+        try:
+            extended_path(target).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def backup_sqlite(
     source: str | Path,
     destination: str | Path,
@@ -413,28 +427,39 @@ def backup_sqlite(
     ):
         raise BackupError("refusing to overwrite existing backup manifest")
     create_output(destination_path)
+    manifest_created = False
     try:
-        structural = _copy_verified_sqlite(
-            source_path,
-            destination_path,
-            automatic_upgrade=automatic_upgrade,
-            immutable_when_closed=True,
-            progress=progress,
-        )
-    except _ClosedWalChangedError:
-        structural = _copy_verified_sqlite(
-            source_path,
-            destination_path,
-            automatic_upgrade=automatic_upgrade,
-            immutable_when_closed=False,
-            progress=progress,
-        )
-    structural = seal_backup_manifest(structural)
-    if manifest_path is not None and manifest_io is not None:
-        manifest_io.parent.mkdir(parents=True, exist_ok=True)
-        safe_path(manifest_path)
-        with manifest_io.open("x", encoding="utf-8") as stream:
-            stream.write(json.dumps(structural, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+        try:
+            structural = _copy_verified_sqlite(
+                source_path,
+                destination_path,
+                automatic_upgrade=automatic_upgrade,
+                immutable_when_closed=True,
+                progress=progress,
+            )
+        except _ClosedWalChangedError:
+            _unlink_sqlite_files(destination_path)
+            create_output(destination_path)
+            structural = _copy_verified_sqlite(
+                source_path,
+                destination_path,
+                automatic_upgrade=automatic_upgrade,
+                immutable_when_closed=False,
+                progress=progress,
+            )
+        structural = seal_backup_manifest(structural)
+        if manifest_path is not None and manifest_io is not None:
+            manifest_io.parent.mkdir(parents=True, exist_ok=True)
+            safe_path(manifest_path)
+            with manifest_io.open("x", encoding="utf-8") as stream:
+                manifest_created = True
+                stream.write(json.dumps(structural, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+    except BaseException:
+        _unlink_sqlite_files(destination_path)
+        if manifest_created and manifest_io is not None:
+            with suppress(OSError):
+                manifest_io.unlink()
+        raise
     return {"backup_path": str(destination_path), **structural}
 
 

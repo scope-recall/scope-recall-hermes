@@ -22,6 +22,7 @@ from .candidate_tables import (
     EFFECTIVE_ORIGIN_SQL,
     HEAD_COLUMNS,
     HEAD_JOINS,
+    QUIET_WAITING_REASONS_SQL,
     auto_evaluable_sql,
     eligible_candidate_sql,
     is_live_head,
@@ -64,20 +65,17 @@ def _select_human_evidence(
 
 
 _DIRECT_EVIDENCE_SQL = f"""
-WITH direct AS MATERIALIZED (
-    SELECT s.event_id,s.source_revision,LENGTH(s.content) AS clen
-    FROM source_events s NOT INDEXED
-    WHERE {{context}} AND s.read_blocked=0 AND s.suppressed=0 AND {EFFECTIVE_ORIGIN_SQL}='human_direct'
-      AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
-          AND b.object_ref=s.event_id AND (b.read_blocked=1 OR b.suppressed=1)))
 SELECT t.key, (
     SELECT json_group_array(json_array(obs,sref,srev,len))
     FROM (
-        SELECT e.observed_at AS obs,e.source_ref AS sref,e.source_revision AS srev,d.clen AS len
+        SELECT e.observed_at AS obs,e.source_ref AS sref,e.source_revision AS srev,LENGTH(s.content) AS len
         FROM candidate_evidence e
-        CROSS JOIN direct d ON e.source_ref=d.event_id AND e.source_revision=d.source_revision
+        CROSS JOIN source_events s ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
         WHERE e.candidate_ref=json_extract(t.value,'$[0]')
           AND e.candidate_revision=json_extract(t.value,'$[1]')
+          AND {{context}} AND s.read_blocked=0 AND s.suppressed=0 AND {EFFECTIVE_ORIGIN_SQL}='human_direct'
+          AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
+              AND b.object_ref=s.event_id AND (b.read_blocked=1 OR b.suppressed=1))
         ORDER BY e.observed_at DESC,e.source_ref,e.source_revision DESC LIMIT 16
     )
 )
@@ -375,7 +373,14 @@ class CandidateSweeps(CandidateIntake):
             .rowcount
         )
 
-    def _settling_rows(self, refs: tuple[tuple[str, int], ...] | None = None, *, skip_queued_subquery: bool = False):
+    def _settling_rows(
+        self,
+        refs: tuple[tuple[str, int], ...] | None = None,
+        *,
+        skip_queued_subquery: bool = False,
+        skip_unanswerable_quiet: bool = False,
+        rule_version: str = RULE_VERSION,
+    ):
         """Live candidates holding evidence, for the settle sweep and the doctor alike.
 
         ``waiting_evidence`` is included, not just ``pending_evaluation``: a
@@ -391,6 +396,42 @@ class CandidateSweeps(CandidateIntake):
                 return []
             only = f"AND (l.candidate_ref,l.candidate_revision) IN (VALUES {','.join('(?,?)' for _ in refs)})"
             only_params = tuple(value for ref in refs for value in ref)
+        quiet_filter, quiet_params = "", ()
+        if skip_unanswerable_quiet:
+            quiet_filter = f"""AND NOT COALESCE(
+                l.processing_state='waiting_evidence'
+                AND l.reason IN ({QUIET_WAITING_REASONS_SQL})
+                AND l.rule_version=?
+                AND l.last_evaluated_at IS NOT NULL
+                AND (l.last_evidence_at IS NULL OR julianday(l.last_evidence_at)<=julianday(l.last_evaluated_at))
+                AND julianday(l.updated_at)<=julianday(l.last_evaluated_at)
+                AND EXISTS (
+                    SELECT 1 FROM candidate_evaluations ue
+                    WHERE ue.candidate_ref=l.candidate_ref
+                      AND ue.candidate_revision=l.candidate_revision
+                      AND ue.evidence_fingerprint=l.evidence_fingerprint
+                      AND ue.rule_version=l.rule_version
+                      AND ue.state='waiting_evidence'
+                      AND ue.reason=l.reason
+                      AND (
+                          (
+                              l.last_evidence_at IS NOT NULL
+                              AND COALESCE(julianday(l.last_evidence_at)<=julianday(ue.created_at), 0)
+                          )
+                          OR (
+                              l.last_evidence_at IS NULL
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM candidate_evidence ev2
+                                  WHERE ev2.candidate_ref=l.candidate_ref
+                                    AND ev2.candidate_revision=l.candidate_revision
+                                    AND julianday(ev2.observed_at)>julianday(ue.created_at)
+                              )
+                          )
+                      )
+                ),
+                0
+            )"""
+            quiet_params = (rule_version,)
         queued_expr = (
             "0"
             if skip_queued_subquery
@@ -404,19 +445,21 @@ class CandidateSweeps(CandidateIntake):
                        {queued_expr} AS queued
                 FROM candidate_lifecycle l {HEAD_JOINS}
                 WHERE l.processing_state IN ('pending_evaluation','waiting_evidence')
-                  AND l.reason<>'authority_revoked' AND {context} {only}
+                  AND l.reason<>'authority_revoked' AND {context} {only} {quiet_filter}
                   AND c.current_revision=l.candidate_revision AND c.read_blocked=0 AND c.suppressed=0
                   AND {auto_evaluable_sql("v.")}
                   AND EXISTS(SELECT 1 FROM candidate_evidence ev
                       WHERE ev.candidate_ref=l.candidate_ref AND ev.candidate_revision=l.candidate_revision)
                 ORDER BY l.last_evidence_at,l.candidate_ref,l.candidate_revision""",
-                (*params, *only_params),
+                (*params, *only_params, *quiet_params),
             )
             .fetchall()
         )
 
     @contextmanager
-    def _settling_scan(self, *, now: str | None = None):
+    def _settling_scan(
+        self, *, now: str | None = None, skip_unanswerable_quiet: bool = False, rule_version: str = RULE_VERSION
+    ):
         """Stream settling headers with first-hand evidence resolved on demand per candidate.
 
         Small batches keep the per-candidate ``_question`` path.  Large batches
@@ -432,7 +475,11 @@ class CandidateSweeps(CandidateIntake):
                 "SELECT candidate_ref,candidate_revision FROM candidate_evaluations WHERE state='queued'"
             )
         }
-        rows = self._settling_rows(skip_queued_subquery=True)
+        rows = self._settling_rows(
+            skip_queued_subquery=True,
+            skip_unanswerable_quiet=skip_unanswerable_quiet,
+            rule_version=rule_version,
+        )
         direct = None
         if len(rows) >= _INDEX_SCAN_MIN_ROWS:
             keys = [
@@ -536,7 +583,11 @@ class CandidateSweeps(CandidateIntake):
         if type(limit) is not int or not 1 <= limit <= 64:
             raise ContractError("INPUT_INVALID", "settle_limit")
         rule_version = rule(rule_version)
-        with self._settling_scan(now=now) as (queued_keys, rows, direct):
+        with self._settling_scan(now=now, skip_unanswerable_quiet=True, rule_version=rule_version) as (
+            queued_keys,
+            rows,
+            direct,
+        ):
             found = []
             for row in rows:
                 if len(found) >= limit:

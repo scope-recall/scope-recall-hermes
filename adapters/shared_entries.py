@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from scope_recall.contracts import (
     TrustedContext,
 )
 from scope_recall.core.entry_control import account_pin, current_account_pin, local_account_matches
+from scope_recall.core.retained_artifacts import extended_path, is_link_reparse, is_macos_system_symlink
 from scope_recall.core.storage import SQLiteStorage
 from scope_recall.host_registry import HOSTS
 
@@ -216,12 +218,182 @@ def shared_entry_for_home(payload: dict[str, Any], entry_id: str, *, hermes_home
     return record
 
 
+def strip_extended_drive_prefix(path: Path) -> Path:
+    """Strip Windows ``\\\\?\\<drive>:\\`` prefix for canonical equality and containment checks."""
+    if os.name != "nt":
+        return path
+    raw = os.fspath(path)
+    if (
+        len(raw) >= 7
+        and raw[:4] in ("\\\\?\\", "//?/")
+        and raw[4].isascii()
+        and raw[4].isalpha()
+        and raw[5] == ":"
+        and raw[6] in ("\\", "/")
+    ):
+        return Path(raw[4:])
+    return path
+
+
+def is_remote_network_path_str(raw: str) -> bool:
+    """Return True for UNC, mixed-slash UNC, device namespaces, or Windows mapped network drives.
+
+    Allows valid local Windows extended drive paths (``\\\\?\\C:\\...``) while still checking whether
+    the unwrapped drive letter is a mapped network drive (``DRIVE_REMOTE``).
+    """
+    if not raw:
+        return False
+    norm = raw.replace("/", "\\")
+    drive: str | None = None
+    if norm.startswith("\\\\?\\"):
+        tail = norm[4:]
+        if tail.upper().startswith("UNC\\"):
+            return True
+        if len(tail) >= 3 and tail[0].isascii() and tail[0].isalpha() and tail[1:3] == ":\\":
+            drive = tail[:2]
+        else:
+            return True
+    elif norm.startswith("\\\\"):
+        return True
+    elif os.name == "nt" and len(norm) >= 2 and norm[0].isascii() and norm[0].isalpha() and norm[1] == ":":
+        drive = norm[:2]
+    if os.name == "nt" and drive is not None:
+        try:
+            windll = getattr(ctypes, "windll", None)
+            if windll is not None and windll.kernel32.GetDriveTypeW(drive + "\\") == 4:
+                return True
+        except (AttributeError, OSError):
+            return True
+    return False
+
+
+def _is_remote_network_path(path: Path) -> bool:
+    """Return True for UNC network paths or Windows mapped network drives (DRIVE_REMOTE)."""
+    return is_remote_network_path_str(os.fspath(path))
+
+
+def is_untrusted_sessions_root(path: Path) -> bool:
+    """Return True if ``path`` is a network path or traverses any non-system symlink/junction."""
+    if _is_remote_network_path(path):
+        return True
+    for candidate in (path, *path.parents):
+        if candidate != path and is_macos_system_symlink(candidate):
+            continue
+        try:
+            io_candidate = extended_path(candidate)
+            if os.path.lexists(io_candidate) and is_link_reparse(io_candidate.lstat()):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _reject_link_chain(path: Path) -> None:
+    """Refuse a symlink/reparse point or any symlink/junction ancestor and network paths."""
+    if _is_remote_network_path(path):
+        raise HermesIdentityError("shared store entry sessions_root must be a local path")
+    if is_untrusted_sessions_root(path):
+        raise HermesIdentityError("shared store entry sessions_root must not traverse a link")
+
+
+def _parse_sessions_root(value: object, *, host: str) -> Path | None:
+    """Parse an optional Codex sessions_root syntactically without failing read paths if disk changes later."""
+    if value is None:
+        return None
+    if host != "codex":
+        raise HermesIdentityError("sessions_root is only supported for codex entries")
+    text = bounded_text(value, field="sessions_root")
+    if is_remote_network_path_str(text):
+        raise HermesIdentityError("shared store entry sessions_root must be a local path")
+    raw = Path(text).expanduser()
+    if not raw.is_absolute():
+        raise HermesIdentityError("shared store entry sessions_root must be absolute")
+    return raw
+
+
+def _validated_sessions_root(value: object, *, host: str) -> Path | None:
+    """Validate an operator-declared Codex sessions directory strictly on write."""
+    raw = _parse_sessions_root(value, host=host)
+    if raw is None:
+        return None
+    _reject_link_chain(raw)
+    resolved = strip_extended_drive_prefix(raw.resolve())
+    if resolved == Path(resolved.anchor):
+        raise HermesIdentityError("sessions_root cannot be a filesystem root")
+    try:
+        home_resolved = strip_extended_drive_prefix(Path.home().resolve())
+    except RuntimeError:
+        home_resolved = None
+    if home_resolved is not None and resolved == home_resolved:
+        raise HermesIdentityError("sessions_root cannot be the user home directory")
+    return resolved
+
+
+def validated_sessions_root_input(value: Path | str) -> Path:
+    """Validate raw CLI/API sessions_root input before resolving symlinks or probing UNC paths."""
+    text = bounded_text(str(value), field="sessions_root")
+    if is_remote_network_path_str(text):
+        raise HermesIdentityError("shared store entry sessions_root must be a local path")
+    raw = Path(text).expanduser()
+    if not raw.is_absolute():
+        raise HermesIdentityError("shared store entry sessions_root must be absolute")
+    validated = _validated_sessions_root(str(raw), host="codex")
+    assert validated is not None
+    return validated
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    a, b = strip_extended_drive_prefix(first), strip_extended_drive_prefix(second)
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def check_sessions_root_boundary(
+    sessions_root: Path | None,
+    *,
+    store: Path,
+    home: Path,
+    entries: Sequence[Mapping[str, Any]],
+    entry_id: str,
+) -> None:
+    """Bidirectionally forbid overlap with the store, own scope-recall dir, other homes, or other sessions_roots."""
+    if sessions_root is None:
+        return
+    resolved = sessions_root.resolve()
+    store_resolved = store.resolve()
+    if _paths_overlap(resolved, store_resolved):
+        raise HermesIdentityError("sessions_root cannot overlap the shared store")
+    own_meta = (home.resolve() / "scope-recall").resolve()
+    if _paths_overlap(resolved, own_meta):
+        raise HermesIdentityError("sessions_root cannot overlap the entry's scope-recall directory")
+    for entry in entries:
+        if entry.get("entry_id") == entry_id or entry.get("detached_at"):
+            continue
+        other_raw = Path(bounded_text(entry.get("home"), field="home"))
+        other_home = other_raw.resolve() if may_inspect_entry_home(dict(entry)) else other_raw
+        if _paths_overlap(resolved, other_home):
+            raise HermesIdentityError("sessions_root cannot overlap another entry's home")
+        other_sessions = _parse_sessions_root(entry.get("sessions_root"), host=str(entry.get("host") or ""))
+        if other_sessions is not None and _paths_overlap(resolved, other_sessions):
+            raise HermesIdentityError("sessions_root cannot overlap another entry's sessions_root")
+
+
+def with_sessions_root(record: Mapping[str, Any], sessions_root: Path | str | None) -> dict[str, Any]:
+    """Return a copy of an entry record with an explicitly validated (or cleared) Codex sessions_root."""
+    updated = dict(record)
+    if sessions_root is None:
+        updated.pop("sessions_root", None)
+    else:
+        updated["sessions_root"] = str(_validated_sessions_root(str(sessions_root), host=str(record.get("host"))))
+    return updated
+
+
 def _entry_view(store: Path, payload: dict[str, Any], record: Mapping[str, Any]) -> InstallationManifest:
     if record.get("host") not in ENTRY_HOSTS:
         raise HermesIdentityError("shared store entry names an unknown host")
     home = Path(bounded_text(record.get("home"), field="home"))
     if not home.is_absolute():
         raise HermesIdentityError("shared store entry home must be absolute")
+    sessions_root = _parse_sessions_root(record.get("sessions_root"), host=record["host"])
     fields = {name: check(record.get(name)) for name, check in REQUIRED_FIELDS}
     if HOSTS[record["host"]].integration == "mcp" and any(row["writable_scope_ids"] for row in fields["audiences"]):
         raise HermesIdentityError("a read-only MCP entry cannot hold writable scopes")
@@ -241,6 +413,7 @@ def _entry_view(store: Path, payload: dict[str, Any], record: Mapping[str, Any])
         entry_name=_display_name(record.get("display_name")),
         entry_host=record["host"],
         local_account_id=checked_pin,
+        sessions_root=sessions_root,
         agent_identity=bounded_text(record["agent_identity"], field="agent_identity")
         if "agent_identity" in record
         else None,
@@ -458,6 +631,10 @@ def check_attachment_target(store: Path, payload: dict[str, Any], *, home: Path,
             raise HermesIdentityError("entry_id is already attached from another home")
         if entry["entry_id"] != entry_id and same_home and not entry.get("detached_at"):
             raise HermesIdentityError("home is already attached as another entry")
+        if entry["entry_id"] != entry_id and not entry.get("detached_at") and entry.get("sessions_root"):
+            other_root = _parse_sessions_root(entry["sessions_root"], host=entry["host"])
+            if other_root is not None and _paths_overlap(home.resolve(), other_root):
+                raise HermesIdentityError("home overlaps another entry's sessions_root")
 
 
 def attach_shared_record(root: Path | str, record: dict[str, Any], *, now: str) -> InstallationManifest:
@@ -470,6 +647,10 @@ def attach_shared_record(root: Path | str, record: dict[str, Any], *, now: str) 
     payload = read_shared_payload(store)
     home = Path(record["home"])
     check_attachment_target(store, payload, home=home, entry_id=record["entry_id"], host=record["host"])
+    sessions_root = _validated_sessions_root(record.get("sessions_root"), host=record["host"])
+    check_sessions_root_boundary(
+        sessions_root, store=store, home=home, entries=payload["entries"], entry_id=record["entry_id"]
+    )
     before = frozenset(payload["scope_ids"])
     after = before | frozenset(record["scope_ids"])
     updated = _checked_shared_payload(

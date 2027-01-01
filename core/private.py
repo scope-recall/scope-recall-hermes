@@ -654,6 +654,17 @@ def claim_blocked(tx, intervals, claim) -> bool:
     for row in rows:
         if any(interval["mode"] == "full" and _source_matches(interval, row) for interval in intervals):
             return True
+    if getattr(claim, "payload", None) and claim.payload.get("kind") == "observation":
+        obs = (
+            tx._check()
+            .execute(
+                "SELECT manifest_json FROM observations WHERE claim_ref=? AND claim_revision=?",
+                (claim.ref, claim.revision),
+            )
+            .fetchone()
+        )
+        if obs is not None and _manifest_blocked(tx, intervals, obs["manifest_json"]):
+            return True
     return False
 
 

@@ -27,6 +27,7 @@ from .events import (
 )
 from .inbox_rules import REKEY_MARKER, deleted_forms, deleted_text, holds_events, waiting
 from .injection_guard import notice
+from .retractions import record_safety_retraction
 from .secret_patterns import SECRET_RULES_VERSION, secret_structure_pattern_names
 from .source_records import PROJECT_IDENTITY_KEY, SourceWrite, StoredSource
 from .visibility import allowed, deletion_allows
@@ -210,7 +211,9 @@ class Sources:
             is not None
         )
 
-    def _copies_a_suppressed_source(self, conn, scope_id: str, group_key: str, event) -> bool:
+    def _copies_a_suppressed_source(
+        self, conn, scope_id: str, group_key: str, event, *, current_key: tuple[str, int] | None = None
+    ) -> bool:
         """A capture given a new key because another message held its key (``inbox_rules.REKEY_MARKER``) that is a
         copy of a suppressed or deleted message is suppressed with it.  Its new key is a group of its own, which the
         first message's suppression does not reach: a suppressed message sent again under a colliding key would come
@@ -255,11 +258,21 @@ class Sources:
                 rekeyed=True,
             )
         if copy:
-            conn.execute(
-                """UPDATE source_events SET suppressed=1 WHERE source_group_key=? AND scope_id=?
-                            AND project_id IS ? AND branch_id IS ?""",
-                (group_key, *partition),
-            )
+            if current_key is not None:
+                updated = conn.execute(
+                    """UPDATE source_events SET suppressed=1 WHERE source_group_key=? AND scope_id=?
+                                AND project_id IS ? AND branch_id IS ? AND suppressed=0
+                                AND NOT (event_id=? AND source_revision=?)""",
+                    (group_key, *partition, current_key[0], current_key[1]),
+                ).rowcount
+            else:
+                updated = conn.execute(
+                    """UPDATE source_events SET suppressed=1 WHERE source_group_key=? AND scope_id=?
+                                AND project_id IS ? AND branch_id IS ? AND suppressed=0""",
+                    (group_key, *partition),
+                ).rowcount
+            if updated:
+                record_safety_retraction(conn, (scope_id,))
         return copy
 
     def _source_ref(self, key: str) -> str:
@@ -511,7 +524,7 @@ class Sources:
         if (
             (group_policy is not None and group_policy["suppressed"])
             or self._inherits_suppression(conn, scope_id, event["content"])
-            or self._copies_a_suppressed_source(conn, scope_id, group_key, event)
+            or self._copies_a_suppressed_source(conn, scope_id, group_key, event, current_key=(ref, revision))
         ):
             conn.execute(
                 "UPDATE source_events SET suppressed=1 WHERE event_id=? AND source_revision=?", (ref, revision)

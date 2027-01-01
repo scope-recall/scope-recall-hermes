@@ -1198,6 +1198,76 @@ def _check_capture_authorization(report: DoctorReport, instance: Path, binding) 
         )
 
 
+def _recent_native_refusals(native_dir: Path, reasons: frozenset[str]) -> dict[str, int]:
+    """Summarize non-sensitive refusal codes from the 64 most recently touched witness files."""
+    refusals: dict[str, int] = {}
+    if not native_dir.is_dir():
+        return refusals
+    candidates: list[tuple[int, str, Path]] = []
+    for state_file in native_dir.glob("*.json"):
+        try:
+            if state_file.is_symlink():
+                continue
+            stat = state_file.stat()
+            if stat.st_size <= _CONTROL_FILE_LIMIT:
+                candidates.append((stat.st_mtime_ns, state_file.name, state_file))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _mtime, _name, state_file in candidates[:64]:
+        try:
+            payload = json.loads(state_file.read_text(encoding="utf-8"))
+            reason = payload.get("last_refusal") if isinstance(payload, dict) else None
+            if type(reason) is str and reason in reasons:
+                refusals[reason] = refusals.get(reason, 0) + 1
+        except (OSError, ValueError):
+            continue
+    return refusals
+
+
+def _check_codex_native_binding(report: DoctorReport, instance: Path, binding, data_directory: Path) -> None:
+    """Report non-sensitive Codex session-root and native-binding diagnostics for local shared entries."""
+    if report.host != "codex" or binding.installation_kind != "shared":
+        return
+    if (_hermes_data_dir(instance) / "remote-server.json").is_file():
+        return
+    from scope_recall.adapters.clients.native_binding import REFUSAL_REASONS
+    from scope_recall.adapters.shared_entries import is_untrusted_sessions_root
+
+    try:
+        attachment = read_attachment(instance)
+        if attachment is None or attachment.host != "codex":
+            return
+        manifest = shared_entry_manifest(data_directory, attachment.entry_id, hermes_home=instance)
+    except Exception:  # noqa: BLE001 - binding check already reported malformed manifests
+        return
+    sessions_root = manifest.sessions_root or (instance / "sessions")
+    if is_untrusted_sessions_root(sessions_root):
+        record_check(
+            report,
+            "codex_sessions_root",
+            "invalid_link",
+            "Configured Codex sessions_root traverses a symlink/junction or network path; "
+            "native request binding and background ledger replay refuse it.",
+        )
+    elif sessions_root.is_dir():
+        source = "configured" if manifest.sessions_root is not None else "home"
+        record_check(report, "codex_sessions_root", "ok", source)
+    else:
+        record_check(
+            report,
+            "codex_sessions_root",
+            "missing",
+            "No Codex sessions directory found under the trusted root; native request binding "
+            "(propose_memory/revise/forget) and background ledger replay require either attaching CODEX_HOME "
+            "or declaring --sessions-root <codex-sessions-dir> with scope-recall attach.",
+        )
+    refusals = _recent_native_refusals(_hermes_data_dir(instance) / "native-requests", REFUSAL_REASONS)
+    if refusals:
+        summary = ", ".join(f"{code}={count}" for code, count in sorted(refusals.items()))
+        record_check(report, "codex_native_binding", "refused", summary)
+
+
 def _check_local_reranker(report: DoctorReport, data_directory: Path) -> None:
     """Report optional reranker availability without changing the store's health classification."""
     from scope_recall.runtime.local_reranker import (
@@ -1258,6 +1328,7 @@ def run_doctor(
     check_runtime_config_present(report, data_directory)
     _check_vector_threshold(report, binding, data_directory, instance=instance)
     _check_local_reranker(report, data_directory)
+    _check_codex_native_binding(report, instance, binding, data_directory)
 
     readable = check_storage(report, binding, data_directory)
     if entry_accounts:

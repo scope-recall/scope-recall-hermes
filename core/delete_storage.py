@@ -183,6 +183,14 @@ class Deletions:
                         pending.append(self.target(row[1]))
                     else:
                         raise ContractError("DERIVATION_INVALID", "unresolved_dependency_kind")
+                # Cover legacy observations whose manifest members predated derived_from evidence_links.
+                obs_refs = conn.execute(
+                    "SELECT DISTINCT o.claim_ref FROM observations o, json_each(o.manifest_json) m "
+                    "WHERE json_extract(m.value, '$.ref')=?",
+                    (target.ref,),
+                ).fetchall()
+                for row in obs_refs:
+                    pending.append(self.target(row[0]))
             for row in lineage.dependents_on(conn, target.kind, target.ref):
                 if row[0] not in OBJECT_TABLES:
                     raise ContractError("DERIVATION_INVALID", "unresolved_dependency_kind")
@@ -407,9 +415,19 @@ class Deletions:
             ).rowcount
         return requeued
 
-    @staticmethod
-    def _purge_capture_staging(conn, partitions, digests, groups, forgotten_texts, versions) -> None:
-        """Purge matching deleted captures from disk staging alongside ``capture_inbox``."""
+    def _purge_capture_staging(
+        self,
+        conn,
+        partitions,
+        digests,
+        groups,
+        forgotten_texts,
+        versions,
+        *,
+        epoch_context: tuple[str, int] | None = None,
+        staging_errors: list[BaseException] | None = None,
+    ) -> None:
+        """Schedule disk staging cleanup to run only after the delete transaction commits."""
         db_file = next(
             (row[2] for row in conn.execute("PRAGMA database_list").fetchall() if row[1] == "main" and row[2]),
             "",
@@ -419,28 +437,85 @@ class Deletions:
         # Lazy import relies on capture_staging having no edge back to delete_storage.
         from . import capture_staging
 
-        storedir = Path(db_file).parent
+        db_path = Path(db_file)
+        storedir = db_path.parent
+        target_partitions = tuple(partitions)
+        if not target_partitions:
+            return
+        from .retained_artifacts import extended_path
+
+        staging_dir = storedir / capture_staging.STAGING_DIRECTORY
+        if not extended_path(staging_dir).is_dir():
+            return
+        active_partitions = tuple(
+            partition
+            for partition in target_partitions
+            if capture_staging.pending_paths(storedir, (partition[0],), partition[1], partition[2])
+        )
+        if not active_partitions:
+            return
+        partition_steps: list[tuple[str, str | None, str | None, tuple[int, int] | None]] = []
+        for scope, project, branch in active_partitions:
+            if epoch_context is not None:
+                op_id, checked_epoch = epoch_context
+                prior_row = conn.execute(
+                    """SELECT coalesce(max(memory_epoch), 0)
+                    FROM deletion_operations
+                    WHERE mode='delete'
+                      AND operation_id!=?
+                      AND memory_epoch<=?
+                      AND project_id IS ?
+                      AND branch_id IS ?
+                      AND EXISTS(SELECT 1 FROM json_each(scope_ids_json) WHERE value=?)""",
+                    (op_id, checked_epoch, project, branch, scope),
+                ).fetchone()
+                min_prior_epoch = int(prior_row[0]) if prior_row is not None else 0
+                step: tuple[int, int] | None = (min_prior_epoch, checked_epoch)
+            else:
+                step = None
+            partition_steps.append((scope, project, branch, step))
         frozen_digests = frozenset(digests)
         frozen_groups = frozenset(groups)
         frozen_versions = frozenset(versions)
-        for scope, project, branch in partitions:
-            capture_staging.purge_matching(
-                storedir,
-                (scope,),
-                project,
-                branch,
-                lambda payload_json: holds(
-                    payload_json,
-                    frozen_digests,
-                    frozen_groups,
-                    forgotten_texts(),
-                    rekeyed=False,
-                    versions=frozen_versions,
-                ),
-            )
+        frozen_texts = forgotten_texts()
+        strict = staging_errors is not None
 
-    @classmethod
-    def _purge_pending_captures(cls, conn, targets, digests, groups, forgotten_texts, versions) -> None:
+        def _run() -> None:
+            if not extended_path(staging_dir).is_dir():
+                return
+            for scope, project, branch, step in partition_steps:
+                try:
+                    capture_staging.purge_matching(
+                        storedir,
+                        (scope,),
+                        project,
+                        branch,
+                        lambda payload_json: holds(
+                            payload_json,
+                            frozen_digests,
+                            frozen_groups,
+                            frozen_texts,
+                            rekeyed=False,
+                            versions=frozen_versions,
+                        ),
+                        strict=strict,
+                        epoch_step=step,
+                    )
+                except Exception as exc:  # noqa: BLE001 - isolate one partition failure from remaining partitions
+                    if staging_errors is not None:
+                        staging_errors.append(exc)
+
+        self._tx.after_commit(_run)
+
+    def _purge_pending_captures(
+        self,
+        conn,
+        targets,
+        digests,
+        groups,
+        forgotten_texts,
+        versions,
+    ) -> set[tuple[str, str | None, str | None]]:
         partitions = {(t.scope_id, t.project_id, t.branch_id) for t in targets}
         for scope, project, branch in partitions:
             for token, code in conn.execute(
@@ -457,16 +532,48 @@ class Deletions:
                     versions=frozenset(versions),
                 ):
                     conn.execute("DELETE FROM capture_inbox WHERE token=?", (token,))
-        if partitions:
-            cls._purge_capture_staging(conn, partitions, digests, groups, forgotten_texts, versions)
+        return partitions
 
-    def apply_blocks(self, op, targets, *, delete: bool, now: str | None = None):
+    @staticmethod
+    def _collect_event_deletion_metadata(conn, targets) -> tuple[set, set, set, bool]:
+        """Collect source digests/groups/versions and verify whether every event target is still intact."""
+        digests, groups, versions = set(), set(), set()
+        all_events_intact = True
+        for target in targets:
+            if target.kind != "event":
+                continue
+            event_rows = conn.execute(
+                "SELECT content_sha256,source_group_key,source_revision,source_event_key "
+                "FROM source_events WHERE event_id=?",
+                (target.ref,),
+            ).fetchall()
+            if not event_rows or any(row[3] == f"removed-{target.ref}" for row in event_rows):
+                all_events_intact = False
+            for digest, group, revision, _source_key in event_rows:
+                digests.add(digest)
+                groups.add(group)
+                versions.add((group, revision))
+        return digests, groups, versions, all_events_intact
+
+    def apply_blocks(
+        self,
+        op,
+        targets,
+        *,
+        delete: bool,
+        now: str | None = None,
+        staging_errors: list[BaseException] | None = None,
+        purge_staging: bool = True,
+    ):
         conn = self._tx._check(write=True)
+        op_row = conn.execute(
+            "SELECT created_at,memory_epoch FROM deletion_operations WHERE operation_id=?", (op,)
+        ).fetchone()
         if now is None:
-            row = conn.execute("SELECT created_at FROM deletion_operations WHERE operation_id=?", (op,)).fetchone()
-            if row is None:
+            if op_row is None:
                 raise ContractError("SOURCE_MISSING", "deletion_operation")
-            now = row["created_at"]
+            now = op_row["created_at"]
+        op_epoch = int(op_row["memory_epoch"]) if op_row is not None else 0
         # Pending captures have no public source ref yet: a row of the affected
         # partition that holds a deleted message (``inbox_rules.holds``; the
         # targets are the whole closure, a deleted claim's sources included) is
@@ -480,15 +587,7 @@ class Deletions:
         # merely held its words would lose captures the contract keeps
         # (``docs/deletion-contract.md``).
 
-        digests, groups, versions = set(), set(), set()
-        for target in targets:
-            for digest, group, revision in conn.execute(
-                "SELECT content_sha256,source_group_key,source_revision FROM source_events WHERE event_id=?",
-                (target.ref,),
-            ).fetchall():
-                digests.add(digest)
-                groups.add(group)
-                versions.add((group, revision))
+        digests, groups, versions, all_events_intact = self._collect_event_deletion_metadata(conn, targets)
         texts: list[frozenset[tuple[str, str]]] = []
 
         def forgotten_texts() -> frozenset[tuple[str, str]]:
@@ -513,10 +612,19 @@ class Deletions:
             return texts[0]
 
         if delete:
-            self._purge_pending_captures(conn, targets, digests, groups, forgotten_texts, versions)
+            partitions = self._purge_pending_captures(conn, targets, digests, groups, forgotten_texts, versions)
+            if partitions and purge_staging:
+                self._purge_capture_staging(
+                    conn,
+                    partitions,
+                    digests,
+                    groups,
+                    forgotten_texts,
+                    versions,
+                    epoch_context=(op, op_epoch) if (all_events_intact and op_epoch > 0) else None,
+                    staging_errors=staging_errors,
+                )
         for target in targets:
-            if delete and target.kind == "claim":
-                lexical_index.forget_claim(conn, target.ref)
             conn.execute(
                 "DELETE FROM consolidation_fragments WHERE work_id IN (SELECT work_id FROM work_items WHERE subject_ref=?)",
                 (target.ref,),
@@ -544,10 +652,17 @@ class Deletions:
                         (digest, target.scope_id, target.project_id, target.branch_id, int(delete), op),
                     )
             table, key = OBJECT_TABLES[target.kind]
-            conn.execute(
-                f"UPDATE {table} SET read_blocked=max(read_blocked,?),suppressed=1 WHERE {key}=?",
-                (int(delete), target.ref),
-            )
+            if delete:
+                conn.execute(
+                    f"UPDATE {table} SET read_blocked=max(read_blocked,1),suppressed=1 WHERE {key}=?",
+                    (target.ref,),
+                )
+                # Run after the head update so the trigger-recorded dirty marker is cleared atomically.
+                if target.kind == "claim":
+                    lexical_index.forget_claim(conn, target.ref)
+            else:
+                # Suppress-only updates omit read_blocked so claim_terms_head does not dirty indexed claims.
+                conn.execute(f"UPDATE {table} SET suppressed=1 WHERE {key}=?", (target.ref,))
             if delete:
                 conn.execute(
                     "UPDATE work_items SET state='obsolete',lease_token=lease_token+1,lease_owner=NULL,lease_until=NULL WHERE subject_ref=? AND state IN ('pending','leased')",
@@ -633,9 +748,10 @@ class Deletions:
                         ),
                     )
             elif kind == "claim":
-                lexical_index.forget_claim(conn, ref)
                 conn.execute("UPDATE claims SET subject='',predicate='' WHERE claim_id=?", (ref,))
                 conn.execute("UPDATE claim_versions SET payload_json='{}' WHERE claim_id=?", (ref,))
+                # Run after blanking the truth rows so claim_terms_head / claim_terms_version dirty markers are cleared.
+                lexical_index.forget_claim(conn, ref)
                 # A candidate's trigger terms are words of its subject, predicate and value, and a blocked
                 # candidate is never woken by them.
                 conn.execute("DELETE FROM candidate_trigger_terms WHERE candidate_ref=?", (ref,))

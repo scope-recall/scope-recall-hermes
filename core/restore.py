@@ -444,7 +444,9 @@ def pending_restore_ledger(storage, authority: InstallationMaintenance) -> tuple
     return ledger, False
 
 
-def _replay_operation(tx, conn, context, entry, checkpoint_epoch) -> int:
+def _replay_operation(
+    tx, conn, context, entry, checkpoint_epoch, *, staging_errors=None, purge_staging: bool = True
+) -> int:
     """Replay one deletion operation of the ledger: the operation, its members' tombstones and, for a delete, the
     purge.  Returns how many objects it names."""
     if set(entry) != {"operation", "members"}:
@@ -513,7 +515,13 @@ def _replay_operation(tx, conn, context, entry, checkpoint_epoch) -> int:
         )
     # Tombstones are applied even to objects not yet present in the old
     # snapshot, so a later replay cannot resurrect them.
-    tx.deletions.apply_blocks(row["operation_id"], targets, delete=row["mode"] == "delete")
+    tx.deletions.apply_blocks(
+        row["operation_id"],
+        targets,
+        delete=row["mode"] == "delete",
+        staging_errors=staging_errors,
+        purge_staging=purge_staging,
+    )
     if row["mode"] == "delete":
         _replay_purge(tx, conn, context, row)
     return len(targets)
@@ -684,6 +692,7 @@ def replay_deletion_ledger(
     context = maintenance_context(storage, authority)
     marker, checkpoint_epoch = _restore_checkpoint(storage, context, ledger)
     count = 0
+    staging_errors: list[BaseException] = []
     with storage._transaction(context, writable=True, remaining_seconds=remaining_seconds, restoring=True) as tx:
         conn = tx._check(write=True)
         clear_body_scan_receipts(conn)
@@ -694,9 +703,6 @@ def replay_deletion_ledger(
         # removes affected rows through apply_blocks; unrelated rows survive.
         if not preserve_capture_inbox:
             conn.execute("DELETE FROM capture_inbox")
-            from . import capture_staging
-
-            capture_staging.clear_all(storage.binding.data_directory)
         conn.execute("DELETE FROM consolidation_fragments")
         conn.execute(
             "UPDATE work_items SET consolidation_offset=0 WHERE state IN ('pending','leased') AND work_type='consolidate'"
@@ -708,7 +714,15 @@ def replay_deletion_ledger(
         if ledger["format"] == LEDGER_FORMAT:
             reset_snapshot_suppression(conn, context.allowed_scope_ids, ledger["suppressed_objects"])
         for entry in ledger["operations"]:
-            count += _replay_operation(tx, conn, context, entry, checkpoint_epoch)
+            count += _replay_operation(
+                tx,
+                conn,
+                context,
+                entry,
+                checkpoint_epoch,
+                staging_errors=staging_errors if preserve_capture_inbox else None,
+                purge_staging=preserve_capture_inbox,
+            )
         for group in ledger["source_groups"]:
             _replay_source_group(conn, context, group)
         for withdrawal in ledger["withdrawals"]:
@@ -720,7 +734,22 @@ def replay_deletion_ledger(
         conn.execute(
             "UPDATE instance_meta SET memory_epoch=max(memory_epoch,?)+1 WHERE singleton=1", (checkpoint_epoch,)
         )
-        resume_candidates(tx, now=datetime.now(UTC).isoformat())
+        from .candidate_tables import QUIET_WAITING_REASONS_SQL, stamp
+
+        restore_now = stamp(datetime.now(UTC))
+        if ledger["format"] == LEDGER_FORMAT:
+            marks = ",".join("?" for _ in context.allowed_scope_ids)
+            conn.execute(
+                f"""UPDATE candidate_lifecycle
+                   SET updated_at=?,
+                       reason=CASE
+                           WHEN reason IN ({QUIET_WAITING_REASONS_SQL}) THEN 'suppression_released'
+                           ELSE reason
+                       END
+                   WHERE scope_id IN ({marks}) AND processing_state='waiting_evidence'""",
+                (restore_now, *context.allowed_scope_ids),
+            )
+        resume_candidates(tx, now=restore_now)
         # A restored pre-release request key must not turn the next mute into
         # an idempotent replay of a suppression that was already released.
         conn.execute(
@@ -728,6 +757,15 @@ def replay_deletion_ledger(
             "ON CONFLICT(action_id) DO NOTHING",
             ("restore-" + ledger_digest(ledger), datetime.now(UTC).isoformat(), checkpoint_epoch + 1),
         )
+    if not preserve_capture_inbox:
+        from . import capture_staging
+
+        try:
+            capture_staging.clear_all(storage.binding.data_directory)
+        except (OSError, TimeoutError) as exc:
+            raise ContractError("RESTORE_UNVERIFIED", "staging_cleanup") from exc
+    elif staging_errors:
+        raise ContractError("RESTORE_UNVERIFIED", "staging_cleanup") from staging_errors[0]
     # The write-ahead log holds the snapshot's pages, deleted words included, until it is truncated, so admission
     # reopens only after that.  A reader still on an older snapshot holds the truncation back (wal_busy); a crash
     # before the unlink below leaves admission closed too, and replaying again is safe.

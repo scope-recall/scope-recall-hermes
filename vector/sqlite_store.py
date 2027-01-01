@@ -12,6 +12,7 @@ import os
 import sqlite3
 import stat
 import threading
+import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -195,6 +196,8 @@ class SQLiteVectorStore(VectorStore):
                 self._ensure_import_columns()
                 seed(self)
                 self._conn.commit()
+                with _SHARED_RO_LOCK:
+                    _LIVE_STORES.add(self)
             except Exception:
                 self.close()
                 raise
@@ -247,6 +250,9 @@ class SQLiteVectorStore(VectorStore):
                         self._conn = self._connect(_io_path(resolved))
                         self._execute("PRAGMA query_only=ON")
                 self._validate_existing_identity()
+                with _SHARED_RO_LOCK:
+                    _LIVE_STORES.add(self)
+                    _ensure_stale_reaper_locked()
             except BaseException:
                 self.close()
                 raise
@@ -273,6 +279,34 @@ class SQLiteVectorStore(VectorStore):
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+            with _SHARED_RO_LOCK:
+                _LIVE_STORES.discard(self)
+                _stop_reaper_if_idle_locked()
+
+    def release_stale_mappings(self) -> bool:
+        """Drop retired generation mmaps without blocking active searches."""
+        if not self._mapped.scopes or self._conn is None:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        prior_timeout: int | None = None
+        try:
+            if self._conn is None or not self._mapped.scopes:
+                return False
+            row = self._conn.execute("PRAGMA busy_timeout").fetchone()
+            if row is not None:
+                prior_timeout = int(row[0])
+            self._conn.execute("PRAGMA busy_timeout = 300")
+            return self._mapped.release_if_stale(self._conn)
+        except (sqlite3.Error, OSError, ValueError, BufferError, RuntimeError):
+            return False
+        finally:
+            if prior_timeout is not None and self._conn is not None:
+                try:
+                    self._conn.execute(f"PRAGMA busy_timeout = {prior_timeout}")
+                except sqlite3.Error:
+                    pass
+            self._lock.release()
 
     def _require_conn(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -709,12 +743,17 @@ class SQLiteVectorStore(VectorStore):
             return []
         with self._store_locked():
             conn = self._require_conn()
-            self._execute("BEGIN")
+            deadline = current_request_deadline()
+            if deadline is not None and deadline.remaining() <= 0:
+                raise TimeoutError("SQLite vector search deadline exhausted")
             try:
+                if deadline is not None:
+                    conn.set_progress_handler(lambda: 1 if deadline.exhausted() else 0, 10_000)
+                self._execute("BEGIN")
                 pending = self._execute("SELECT 1 FROM vector_imports WHERE state!='complete' LIMIT 1").fetchone()
                 if pending:
                     raise RuntimeError("vector_import_pending")
-                return search(
+                result = search(
                     conn,
                     vector,
                     listed,
@@ -723,8 +762,23 @@ class SQLiteVectorStore(VectorStore):
                     limit=limit,
                     index=self._mapped,
                 )
+                if self._mapped.scopes:
+                    with _SHARED_RO_LOCK:
+                        _LIVE_STORES.add(self)
+                        _ensure_stale_reaper_locked()
+                return result
+            except sqlite3.OperationalError as exc:
+                if deadline is not None and (
+                    getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+                    or "interrupted" in str(exc).lower()
+                ):
+                    raise TimeoutError("SQLite vector search deadline exhausted") from exc
+                raise
             finally:
-                conn.rollback()
+                if deadline is not None:
+                    conn.set_progress_handler(None, 0)
+                if conn.in_transaction:
+                    conn.rollback()
 
     def count_rows(self) -> int:
         with self._store_locked():
@@ -745,20 +799,98 @@ class _SharedReadonlyEntry:
 
 _SHARED_RO_LOCK = threading.Lock()
 _SHARED_RO_POOL: dict[tuple[str, str, int, str], _SharedReadonlyEntry] = {}
+_LIVE_STORES: weakref.WeakSet[SQLiteVectorStore] = weakref.WeakSet()
+_STALE_MMAP_REAP_INTERVAL_S = 20.0
+_REAP_STATE: tuple[threading.Thread, threading.Event] | None = None
+
+
+def _stop_reaper_if_idle_locked() -> None:
+    """Stop the background reaper thread once no pooled or standalone vector store remains open."""
+    global _REAP_STATE
+    if not _SHARED_RO_POOL and not _LIVE_STORES and _REAP_STATE is not None:
+        _thread, stop_event = _REAP_STATE
+        _REAP_STATE = None
+        stop_event.set()
+
+
+def release_stale_readonly_mappings() -> int:
+    """Release retired cache-generation mmaps across all open process-shared and standalone vector stores."""
+    with _SHARED_RO_LOCK:
+        seen: dict[int, SQLiteVectorStore] = {}
+        for entry in _SHARED_RO_POOL.values():
+            if not entry.closed:
+                seen[id(entry.store)] = entry.store
+        for store in list(_LIVE_STORES):
+            seen[id(store)] = store
+        stores = list(seen.values())
+    released = 0
+    for store in stores:
+        try:
+            if store.release_stale_mappings():
+                released += 1
+        except Exception:  # noqa: BLE001 - one store error must not abort reaping remaining stores
+            continue
+    return released
+
+
+def _reap_stale_readonly_loop(stop_event: threading.Event) -> None:
+    global _REAP_STATE
+    try:
+        while not stop_event.wait(_STALE_MMAP_REAP_INTERVAL_S):
+            with _SHARED_RO_LOCK:
+                if stop_event.is_set() or (not _SHARED_RO_POOL and not _LIVE_STORES):
+                    if _REAP_STATE is not None and _REAP_STATE[0] is threading.current_thread():
+                        _REAP_STATE = None
+                    stop_event.set()
+                    return
+            try:
+                release_stale_readonly_mappings()
+            except Exception:  # noqa: BLE001 - background reaper thread must never die on a transient fault
+                continue
+    finally:
+        with _SHARED_RO_LOCK:
+            if _REAP_STATE is not None and _REAP_STATE[0] is threading.current_thread():
+                _REAP_STATE = None
+
+
+def _ensure_stale_reaper_locked() -> None:
+    """Start the single lightweight stale-mmap reaper while any shared or standalone store is open."""
+    global _REAP_STATE
+    if _REAP_STATE is not None and _REAP_STATE[0].is_alive() and not _REAP_STATE[1].is_set():
+        return
+    stop_event = threading.Event()
+    thread = threading.Thread(
+        target=_reap_stale_readonly_loop, args=(stop_event,), name="scope-recall-vector-mmap-reap", daemon=True
+    )
+    _REAP_STATE = (thread, stop_event)
+    thread.start()
 
 
 def _release_shared_readonly_mappings(db_path: Path) -> None:
-    """Close mapped cache handles held by in-process shared read-only stores so purge can unlink on Windows."""
+    """Close mapped cache handles held by in-process read-only vector stores so purge can unlink on Windows."""
     try:
         normalized = os.path.normcase(str(db_path.resolve()))
     except OSError:
         normalized = os.path.normcase(os.path.abspath(os.fspath(db_path)))
     with _SHARED_RO_LOCK:
-        stores = [entry.store for key, entry in _SHARED_RO_POOL.items() if key[0] == normalized and not entry.closed]
+        seen: dict[int, SQLiteVectorStore] = {
+            id(entry.store): entry.store
+            for key, entry in _SHARED_RO_POOL.items()
+            if key[0] == normalized and not entry.closed
+        }
+        for store in list(_LIVE_STORES):
+            if not store._readonly:
+                continue
+            try:
+                store_norm = os.path.normcase(str(store.db_path.resolve()))
+            except OSError:
+                store_norm = os.path.normcase(os.path.abspath(os.fspath(store.db_path)))
+            if store_norm == normalized:
+                seen[id(store)] = store
+        stores = list(seen.values())
     for store in stores:
         try:
-            with store._store_locked():
-                store._mapped.close()
+            store.release_stale_mappings()
         except TimeoutError:
             continue
 
@@ -814,6 +946,7 @@ class SharedReadonlySQLiteVectorStore(VectorStore):
                 entry.closed = True
                 if _SHARED_RO_POOL.get(entry.key) is entry:
                     del _SHARED_RO_POOL[entry.key]
+                _stop_reaper_if_idle_locked()
                 to_close = entry.store
         if to_close is not None:
             to_close.close()
@@ -852,6 +985,8 @@ class SharedReadonlySQLiteVectorStore(VectorStore):
                         close_closed_store = True
                     elif self._entry is not entry:
                         raise RuntimeError("SQLite vector store is not open")
+                    else:
+                        _ensure_stale_reaper_locked()
                 if close_closed_store:
                     entry.store.close()
                     raise RuntimeError("SQLite vector store is not open")
@@ -906,6 +1041,12 @@ class SharedReadonlySQLiteVectorStore(VectorStore):
     def count_rows(self) -> int:
         return self._delegate().count_rows()
 
+    def release_stale_mappings(self) -> bool:
+        entry = self._entry
+        if entry is None or entry.closed:
+            return False
+        return entry.store.release_stale_mappings()
+
     def __getattr__(self, name: str) -> Any:
         entry = self._entry
         if entry is None:
@@ -916,4 +1057,9 @@ class SharedReadonlySQLiteVectorStore(VectorStore):
 # The compatibility import names use the same raw store, never a second storage implementation.
 SQLiteBruteForceVectorStore = SQLiteVectorStore
 
-__all__ = ["SQLiteVectorStore", "SQLiteBruteForceVectorStore", "SharedReadonlySQLiteVectorStore"]
+__all__ = [
+    "SQLiteVectorStore",
+    "SQLiteBruteForceVectorStore",
+    "SharedReadonlySQLiteVectorStore",
+    "release_stale_readonly_mappings",
+]

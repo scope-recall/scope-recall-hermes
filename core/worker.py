@@ -11,7 +11,7 @@ from functools import partial
 from typing import Any
 
 from ..contracts import ContractError, TrustedContext
-from . import private
+from . import lexical_index, private
 from .admission import resume_deferred
 from .candidate_lifecycle import PROCESS_BATCH_LIMIT, CandidateEvaluator
 from .consolidate import candidate_evaluation_messages, consolidation_messages
@@ -31,6 +31,7 @@ from .session_brief import dirty_scopes, rebuild_scope
 from .source_storage import backfill_secret_scans
 from .storage import SQLiteStorage
 from .summary_storage import queue_summaries
+from .truth_connection import TruthDatabaseConnectionError
 from .work_storage import MAX_RECOVERY_PAGE
 from .worker_candidates import process_candidate_evaluation
 from .worker_consolidation import (
@@ -59,6 +60,7 @@ from .worker_projection import (
     process_rebuild_projection,
     publish_embed_group,
 )
+from .writer_lease import TruthWriterBusyError
 
 __all__ = [
     "FINALIZE_MARGIN_SECONDS",
@@ -81,7 +83,7 @@ SOURCE_PAGES_PER_PASS = 16
 #: Seconds a pass waits after each of those pages.  Each page is its own write, but with the next one begun at once a
 #: hook waiting for the writer lease, which polls every 10 ms (``core/storage.py``), would rarely land in the gap, and
 #: would wait behind every page of the pass instead of one.  Two polls' worth lets it in.
-PAGE_TURN_SECONDS = 0.02
+PAGE_TURN_SECONDS = 0.05
 #: Seconds of those pages a pass spends at most.  A page holds the writer lease while it matches its source
 #: against the candidates sharing a term: 0.5-7 s a page on a shared store with thousands of candidates, so
 #: sixteen pages would hold it for half a minute of each pass.  A small store's pages take
@@ -184,7 +186,11 @@ def _request_reserves(config: WorkerConfig, ports) -> dict[str, float]:
         return {}
     reserve = ordinary + FINALIZE_MARGIN_SECONDS
     longer = model + FINALIZE_MARGIN_SECONDS
-    return {work_type: longer if work_type in _MODEL_REQUEST_TYPES else reserve for work_type in ports}
+    return {
+        work_type: longer if work_type in _MODEL_REQUEST_TYPES else reserve
+        for work_type, port in ports.items()
+        if port is not None
+    }
 
 
 def _projection_model_reserve(config: WorkerConfig) -> float | None:
@@ -240,6 +246,61 @@ class WorkerReceipt:
     settle_swept: bool = False
     #: Whether it filled its page, so that more may be ready behind it.
     settle_partial: bool = False
+    #: Whether ready work went unclaimed because remaining pass time fell below its request reserve.
+    budget_starved: bool = False
+
+
+def _drain_source_pages(storage, clock, context, started: float, budget: float) -> None:
+    """Resume truncated candidate triggers in bounded read/write turns without head-of-line livelock."""
+    pages_started = clock.monotonic()
+    skipped_sources: set[tuple[str, int]] = set()
+    for page_index in range(SOURCE_PAGES_PER_PASS):
+        left = budget_left(started, clock, budget)
+        page_left = SOURCE_PAGE_SECONDS - (clock.monotonic() - pages_started)
+        if left <= budget / 2 or (page_index > 0 and page_left <= 0):
+            break
+        # Keep both the 0.35s defer headroom and the budget/2 floor inside the pass budget.
+        pass_room = max(0.0, left - max(0.35, budget / 2))
+        read_budget = min(page_left, pass_room) if page_left > 0 else min(max(SOURCE_PAGE_SECONDS, 1.0), pass_room)
+        if read_budget <= 0.05:
+            break
+        read_deadline = clock.monotonic() + read_budget
+        target: tuple[str, int] | None = None
+        page = None
+        try:
+            with storage.read(context, remaining_seconds=min(1.0, read_budget)) as tx:
+                conn = tx._check()
+                conn.set_progress_handler(lambda cutoff=read_deadline: int(clock.monotonic() >= cutoff), 5_000)
+                try:
+                    target = tx.candidates.oldest_owed_source(exclude=skipped_sources)
+                    if target is not None:
+                        page = tx.candidates.next_source_page(target=target)
+                finally:
+                    conn.set_progress_handler(None, 0)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT or "interrupted" in str(exc).lower():
+                if target is not None:
+                    skipped_sources.add(target)
+                    defer_threshold = min(2.0, max(0.5, budget * 0.4))
+                    defer_left = budget_left(started, clock, budget)
+                    if read_budget >= defer_threshold and defer_left > 0.05:
+                        try:
+                            with storage.write(context, remaining_seconds=min(0.30, defer_left)) as tx:
+                                tx.candidates.defer_source_page(target[0], target[1], now=clock.utc_now())
+                        except (ContractError, sqlite3.Error, TruthWriterBusyError, TruthDatabaseConnectionError):
+                            pass
+                if clock.monotonic() - pages_started >= SOURCE_PAGE_SECONDS:
+                    break
+                continue
+            raise
+        left = budget_left(started, clock, budget)
+        if page is None or left <= 0:
+            break
+        with storage.write(context, remaining_seconds=min(1.0, left)) as tx:
+            tx.candidates.resume_source_pages(now=clock.utc_now(), page=page)
+        time.sleep(PAGE_TURN_SECONDS)
+        if clock.monotonic() - pages_started >= SOURCE_PAGE_SECONDS:
+            break
 
 
 def _resume_admission(
@@ -260,21 +321,13 @@ def _resume_admission(
     # Each page is chosen in a read and linked in a write of its own, so a capture waits behind at most one
     # page's links, never its matching; the pages may take at most half of the pass, and at most
     # SOURCE_PAGE_SECONDS, on the pass's clock.
-    pages_started = clock.monotonic()
-    for _ in range(SOURCE_PAGES_PER_PASS):
-        left = budget_left(started, clock, budget)
-        if left <= budget / 2:
-            break
-        with storage.read(context, remaining_seconds=min(1.0, left)) as tx:
-            page = tx.candidates.next_source_page()
-        left = budget_left(started, clock, budget)
-        if page is None or left <= 0:
-            break
-        with storage.write(context, remaining_seconds=min(1.0, left)) as tx:
-            tx.candidates.resume_source_pages(now=clock.utc_now(), page=page)
-        time.sleep(PAGE_TURN_SECONDS)
-        if clock.monotonic() - pages_started >= SOURCE_PAGE_SECONDS:
-            break
+    _drain_source_pages(storage, clock, context, started, budget)
+    left = budget_left(started, clock, budget)
+    if left >= 3.0 and hasattr(storage, "passive_wal_checkpoint"):
+        try:
+            storage.passive_wal_checkpoint(context, remaining_seconds=min(1.0, left), min_wal_bytes=32 * 1024 * 1024)
+        except (ContractError, sqlite3.Error, OSError, TruthWriterBusyError, TruthDatabaseConnectionError):
+            pass
     left = budget_left(started, clock, budget)
     if left <= 0:
         return
@@ -394,13 +447,31 @@ def _run_member(storage, clock, context, member, *, run, started: float, budget:
         raise
 
 
-def _other_work_ready(storage, clock, context, started: float, budget: float, kinds: frozenset[str]) -> bool:
+def _other_work_ready(
+    storage,
+    clock,
+    context,
+    started: float,
+    budget: float,
+    kinds: frozenset[str],
+    *,
+    skip_projections: frozenset[str] = frozenset(),
+) -> bool:
     """Whether work this pass can still do, other than candidate evaluation, is ready now."""
     left = budget_left(started, clock, budget)
     if not kinds or left <= 0:
         return False
     with storage.read(context, remaining_seconds=left) as tx:
-        return tx.work.other_work_ready(now=clock.utc_now(), kinds=kinds)
+        return tx.work.other_work_ready(now=clock.utc_now(), kinds=kinds, skip_projections=skip_projections)
+
+
+def _ready_work_types(storage, clock, context, started: float, budget: float, kinds: frozenset[str]) -> frozenset[str]:
+    """Return the subset of ``kinds`` that currently have ready pending work."""
+    left = budget_left(started, clock, budget)
+    if not kinds or left <= 0:
+        return frozenset()
+    with storage.read(context, remaining_seconds=left) as tx:
+        return tx.work.ready_work_types(now=clock.utc_now(), kinds=kinds)
 
 
 def _schedule_settled_chunk(run_chunk, clock, config: WorkerConfig, settled: tuple, stale: tuple, sweep: str | None):
@@ -442,7 +513,11 @@ def _recover_failed_work(
     settled: tuple = ()
     stale: tuple = ()
     sweep = None
-    left = budget_left(started, clock, budget)
+
+    def _upkeep_left() -> float:
+        return budget_left(started, clock, budget)
+
+    left = _upkeep_left()
     if left <= 0:
         return 0, None
     if "evaluate_candidate" in allowed:
@@ -469,20 +544,20 @@ def _recover_failed_work(
             settled = ()
             stale = ()
             sweep = None
-    left = budget_left(started, clock, budget)
+    left = _upkeep_left()
     if left <= 0:
         return 0, (None if settled else sweep)
     recovery_page = min(MAX_RECOVERY_PAGE, config.max_items)
     recovered = 0
 
     def _run_write_chunk(step) -> int:
-        rem = budget_left(started, clock, budget)
+        rem = _upkeep_left()
         if rem <= 0:
             return 0
         chunk_started = clock.monotonic()
         with storage.write(context, remaining_seconds=rem) as tx:
             delta = step(tx) or 0
-        if clock.monotonic() - chunk_started >= 0.05 and budget_left(started, clock, budget) > PAGE_TURN_SECONDS:
+        if clock.monotonic() - chunk_started >= 0.05 and _upkeep_left() > PAGE_TURN_SECONDS:
             time.sleep(PAGE_TURN_SECONDS)
         return int(delta)
 
@@ -492,7 +567,7 @@ def _recover_failed_work(
             tx,
             now=clock.utc_now(),
             limit=min(8, config.max_items),
-            remaining=lambda: budget_left(started, clock, budget),
+            remaining=_upkeep_left,
         )
     )
     recovered += _run_write_chunk(
@@ -503,18 +578,25 @@ def _recover_failed_work(
     )
     if "consolidate" in allowed:
         if callable(getattr(entity_model, "judge", None)):
-            _run_write_chunk(
-                lambda tx: (
-                    queue_summaries(tx, now=clock.utc_now(), limit=128, enabled=config.summary_capable),
-                    queue_entity_backfill(
-                        tx,
-                        now=clock.utc_now(),
-                        limit=min(8, config.max_items),
-                        yield_to=allowed & {"evaluate_candidate"},
-                    ),
-                    0,
-                )[-1]
-            )
+
+            def _queue_summaries_and_entities(tx) -> int:
+                summary_started = clock.monotonic()
+                queue_summaries(
+                    tx,
+                    now=clock.utc_now(),
+                    limit=128,
+                    enabled=config.summary_capable,
+                    remaining=lambda: min(2.0 - (clock.monotonic() - summary_started), _upkeep_left()),
+                )
+                queue_entity_backfill(
+                    tx,
+                    now=clock.utc_now(),
+                    limit=min(8, config.max_items),
+                    yield_to=allowed & {"evaluate_candidate"},
+                )
+                return 0
+
+            _run_write_chunk(_queue_summaries_and_entities)
         recovered += _run_write_chunk(
             lambda tx: tx.work.recover_oversized_consolidations(
                 now=clock.utc_now(), formatter=consolidation_messages, limit=min(8, config.max_items)
@@ -562,15 +644,12 @@ def _recover_failed_work(
 def _pass_work_types(
     storage, clock, context, config: WorkerConfig, ports: dict, started: float, budget: float
 ) -> tuple[frozenset[str], tuple[str, ...]]:
-    """The work types a pass may claim, and the queued ones it has no port for (after resuming admission)."""
+    """The work types a pass may claim, and the queued ones it has no port for."""
     if config.purge_only:
         return frozenset({"purge"}), ()
     allowed = (
         frozenset({"purge", "rebuild_projection", *(kind for kind, port in ports.items() if port is not None)})
         - config.held_work_types
-    )
-    _resume_admission(
-        storage, clock, context, config, started, budget, candidate_available=ports["evaluate_candidate"] is not None
     )
     unavailable = _queued_work_types(
         storage,
@@ -617,7 +696,7 @@ def _embed_group(storage, clock, context, group: tuple, embed, started: float, b
     )
     if failure is not None:
         recorded.update(_finish_embedding_failure(storage, clock, context, group, failure, started, budget))
-    return group, prepared_group, published_group, recorded, failure is not None
+    return group, prepared_group, published_group, recorded, failure
 
 
 def _finish_embedding_failure(storage, clock, context, group, failure, started, budget) -> dict:
@@ -767,6 +846,16 @@ def _claim_idle(storage, clock, context, state: _DrainState, fresh_lane: bool):
             if left <= 0:
                 return (), frozenset(), state.skip_projections, lease_started
             allowed, skip_projections = _claim_budget(state, left)
+            stripped = {wt for wt in (state.allowed - allowed) if left < state.reserves.get(wt, 0.0)}
+            if stripped:
+                state.blocked_by_reserve.update(stripped)
+            if (
+                state.projection_model_reserve is not None
+                and left < state.projection_model_reserve
+                and state.model_projections
+                and not (state.model_projections <= state.skip_projections)
+            ):
+                state.projection_starved = True
             state.allowed = allowed
             items = tx.work.claim_next(
                 state.config.owner_id,
@@ -808,6 +897,12 @@ class _DrainState:
     projection_model_reserve: float | None
     model_projections: frozenset[str]
     skip_projections: frozenset[str] = frozenset()
+    blocked_by_reserve: set[str] = None  # type: ignore[assignment]
+    projection_starved: bool = False
+
+    def __post_init__(self) -> None:
+        if self.blocked_by_reserve is None:
+            self.blocked_by_reserve = set()
 
 
 def _run_claimed_group(
@@ -824,6 +919,7 @@ def _run_claimed_group(
     """Execute one claimed work item (or batched embed group) and record its receipts."""
     item = group[0]
     prepared_group, published_group, recorded = {}, {}, {}
+    group_failure = None
     if item.work_type == "embed" and embed is not None:
         # Embedding is one request per source; batching ready sources keeps rebuilds bounded.
         group = _claim_embed_members(
@@ -836,10 +932,10 @@ def _run_claimed_group(
             started=state.started,
             budget=state.budget,
         )
-        group, prepared_group, published_group, recorded, stopped = _embed_group(
+        group, prepared_group, published_group, recorded, group_failure = _embed_group(
             storage, clock, context, group, embed, state.started, lease_end
         )
-        if stopped:
+        if group_failure is not None:
             state.allowed = state.allowed - {"embed"}
     disposition, error_code = "skipped", None
     for member in group:
@@ -852,6 +948,10 @@ def _run_claimed_group(
         item = member
     # Remaining members stay bounded by the lease they were claimed with so stale work is not paid for.
     rest = [member for member in group if member.work_id not in recorded]
+    if group_failure is not None:
+        if rest:
+            _release_group(storage, clock, context, rest, group_failure.error_code, state.started, state.budget)
+        return item, group_failure.disposition, group_failure.error_code
     for index, member in enumerate(rest):
         member_budget = lease_end if member.work_type == "rebuild_projection" else state.budget
         if member.work_type == "embed":
@@ -916,6 +1016,119 @@ def _update_lane_allowance(
     return allowed
 
 
+def _reconcile_dirty_claims(
+    storage: SQLiteStorage, clock, context: TrustedContext, started: float, upkeep_budget: float, *, batch: int = 100
+) -> int:
+    """Clear a bounded page of stale claim_lexical_dirty markers so recall skips full fallback scans."""
+    left = budget_left(started, clock, upkeep_budget)
+    if left <= 0.05:
+        return 0
+    try:
+        with storage.read(context, remaining_seconds=min(left, 0.25)) as tx:
+            has_dirty = tx._check().execute("SELECT 1 FROM claim_lexical_dirty LIMIT 1").fetchone() is not None
+        if not has_dirty:
+            return 0
+        left = budget_left(started, clock, upkeep_budget)
+        if left <= 0.05:
+            return 0
+        with storage.write(context, remaining_seconds=min(left, 0.4)) as tx:
+            return lexical_index.reconcile_dirty_claims(tx._check(write=True), limit=batch)
+    except (ContractError, TimeoutError, sqlite3.Error):
+        return 0
+
+
+def _run_pass_upkeep(
+    storage: SQLiteStorage,
+    clock,
+    context: TrustedContext,
+    config: WorkerConfig,
+    ports: dict[str, Any],
+    reserves: dict[str, float],
+    window: tuple[float, float],
+    *,
+    projection: tuple[float | None, frozenset[str], frozenset[str]] = (None, frozenset(), frozenset()),
+) -> tuple[float, float]:
+    """Run brief refresh and deferred admission inside an upkeep budget that protects queued work."""
+    started, budget = window
+    projection_model_reserve, skip_projections, model_projections = projection
+    effective_reserves = dict(reserves)
+    active_kinds = frozenset(kind for kind, port in ports.items() if port is not None) - config.held_work_types
+    if (
+        projection_model_reserve is not None
+        and model_projections
+        and "rebuild_projection" not in config.held_work_types
+    ):
+        effective_reserves["rebuild_projection"] = projection_model_reserve
+        active_kinds = active_kinds | {"rebuild_projection"}
+    upkeep_floor = 0.0
+    if not config.purge_only and active_kinds and effective_reserves:
+        try:
+            unblocked = _private_allowed(storage, clock, context, active_kinds, started, min(budget, 1.0))
+            left = budget_left(started, clock, min(budget, 1.0))
+            ready: frozenset[str] = frozenset()
+            if unblocked and left > 0:
+                with storage.read(context, remaining_seconds=left) as tx:
+                    ready = tx.work.ready_work_types(
+                        now=clock.utc_now(),
+                        kinds=unblocked,
+                        skip_projections=skip_projections,
+                    )
+            remaining = budget_left(started, clock, budget)
+            fitting = [
+                effective_reserves[kind]
+                for kind in ready
+                if kind in effective_reserves and effective_reserves[kind] <= remaining
+            ]
+            if fitting:
+                upkeep_floor = max(fitting)
+        except (ContractError, TimeoutError, sqlite3.Error):
+            upkeep_floor = 0.0
+    upkeep_budget = min(budget, max(0.0, budget - upkeep_floor))
+    if upkeep_budget > 0 and budget_left(started, clock, budget) > upkeep_floor:
+        _refresh_briefs(storage, clock, context, started, upkeep_budget)
+    if upkeep_budget > 0 and budget_left(started, clock, budget) > upkeep_floor:
+        _reconcile_dirty_claims(storage, clock, context, started, upkeep_budget, batch=100)
+    if not config.purge_only and upkeep_budget > 0 and budget_left(started, clock, budget) > upkeep_floor:
+        _resume_admission(
+            storage,
+            clock,
+            context,
+            config,
+            started,
+            upkeep_budget,
+            candidate_available=ports["evaluate_candidate"] is not None,
+        )
+    return upkeep_floor, upkeep_budget
+
+
+def _check_budget_starved(storage, clock, context, state: _DrainState) -> bool:
+    """Whether ready work went unclaimed because the pass ran out of reserve for it."""
+    if state.receipts:
+        return False
+    starved = set(state.blocked_by_reserve)
+    if budget_left(state.started, clock, state.budget) <= 0:
+        active = state.allowed if state.allowed else (frozenset(state.reserves) - state.config.held_work_types)
+        starved.update(active & set(state.reserves))
+    if state.projection_starved:
+        starved.add("rebuild_projection")
+    if not starved:
+        return False
+    try:
+        probe_started = clock.monotonic()
+        kinds = _private_allowed(storage, clock, context, frozenset(starved), probe_started, 0.2)
+        return _other_work_ready(
+            storage,
+            clock,
+            context,
+            probe_started,
+            0.2,
+            kinds,
+            skip_projections=state.skip_projections,
+        )
+    except (ContractError, TimeoutError, sqlite3.Error):
+        return False
+
+
 def drain_worker(
     storage: SQLiteStorage,
     clock,
@@ -932,19 +1145,47 @@ def drain_worker(
     if type(remaining_seconds) not in (int, float) or not math.isfinite(remaining_seconds) or remaining_seconds <= 0:
         raise ContractError("DEADLINE_EXCEEDED")
     started, budget = clock.monotonic(), remaining_seconds
-    _refresh_briefs(storage, clock, context, started, budget)
     if candidate is None and callable(getattr(consolidation, "evaluate_candidate", None)):
         candidate = consolidation  # type: ignore[assignment]
     # Missing optional ports are a capability state, not attempted model work.
     # Their items remain pending and become eligible at the next configured wakeup.
     ports = {"consolidate": consolidation, "embed": embed, "evaluate_candidate": candidate}
+    reserves = _request_reserves(config, ports)
+    has_judge = callable(getattr(consolidation, "judge", None))
+    proj_reserve = _projection_model_reserve(config)
+    upkeep_skip, upkeep_model_proj = _projection_lanes(
+        config,
+        consolidation,
+        paused="consolidate" in config.held_work_types,
+        has_judge=has_judge,
+    )
+    upkeep_floor, upkeep_budget = _run_pass_upkeep(
+        storage,
+        clock,
+        context,
+        config,
+        ports,
+        reserves,
+        (started, budget),
+        projection=(proj_reserve, upkeep_skip, upkeep_model_proj),
+    )
     allowed, unavailable = _pass_work_types(storage, clock, context, config, ports, started, budget)
-    recovered, sweep = _recover_failed_work(
-        storage, clock, context, config, allowed, started, budget, entity_model=consolidation
+    recovered, sweep = (
+        _recover_failed_work(
+            storage,
+            clock,
+            context,
+            config,
+            allowed,
+            started,
+            upkeep_budget,
+            entity_model=consolidation,
+        )
+        if upkeep_budget > 0 and budget_left(started, clock, budget) > upkeep_floor
+        else (0, None)
     )
     consolidation_paused = "consolidate" not in allowed
     consolidation_rate_limited = False
-    has_judge = callable(getattr(consolidation, "judge", None))
     skipped_projections, model_projections = _projection_lanes(
         config, consolidation, paused=consolidation_paused, has_judge=has_judge
     )
@@ -963,7 +1204,7 @@ def drain_worker(
         dispositions=Counter(),
         claimed_types=Counter(),
         paused=[],
-        reserves=_request_reserves(config, ports),
+        reserves=reserves,
         projection_model_reserve=_projection_model_reserve(config),
         model_projections=model_projections,
         skip_projections=skipped_projections,
@@ -1021,6 +1262,16 @@ def drain_worker(
         state.allowed = allowed
         if budget_left(started, clock, budget) <= 0:
             break
+    if state.receipts and (rem := budget_left(started, clock, budget)) > 0.35:
+        # After queued model work progressed, spend a tiny slice on any leftover dirty claim markers.
+        _reconcile_dirty_claims(storage, clock, context, clock.monotonic(), min(rem, 0.35), batch=50)
+    if (rem := budget_left(started, clock, budget)) >= 1.5 and hasattr(storage, "passive_wal_checkpoint"):
+        # Interactive hook writes disable wal_autocheckpoint to avoid mid-commit NTFS stalls; flush WAL here instead.
+        try:
+            storage.passive_wal_checkpoint(context, remaining_seconds=min(1.0, rem - 0.5))
+        except (ContractError, sqlite3.Error, OSError, TruthWriterBusyError, TruthDatabaseConnectionError):
+            pass
+    budget_starved = _check_budget_starved(storage, clock, context, state)
     return WorkerReceipt(
         processed=len(state.receipts),
         completed=state.dispositions["completed"],
@@ -1036,4 +1287,5 @@ def drain_worker(
         unavailable_work_types=tuple(dict.fromkeys((*unavailable, *state.paused))),
         settle_swept=sweep == "complete",
         settle_partial=sweep == "partial",
+        budget_starved=budget_starved,
     )

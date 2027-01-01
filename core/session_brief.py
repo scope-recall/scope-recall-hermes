@@ -22,6 +22,7 @@ from .claim_storage import parse_source_ref
 from .claims import statement_key
 from .entry_control import context_fence, entry_changed
 from .recall_budget import estimate_tokens
+from .recall_channels import candidate_sql_cutoff, candidate_sql_interrupted
 from .recall_restatement import host_memory_duplicate, normalized_statement
 from .retrieval import CandidateRef, SearchContext, SearchLimits, optional_json, validate_host_memory_entries
 from .retrieval_hydration import RetrievalHydration
@@ -126,10 +127,12 @@ def _manifest_window_specs(scope_ids, now, context=None):
     claim_where, claim_params = ("1", ()) if context is None else claim_project_filter(context)
     claim_select = (
         "SELECT c.scope_id,c.claim_id AS ref,c.current_revision AS revision,"
-        "coalesce(v.valid_from,v.recorded_from) AS stamp,c.importance,c.pinned FROM claims c"
+        "c.stamp,c.importance,c.pinned FROM ("
+        "SELECT c.scope_id,c.claim_id,c.current_revision,c.branch_id,c.project_id,c.subject,"
+        "c.importance,c.pinned,coalesce(v.valid_from,v.recorded_from) AS stamp FROM claims c"
     )
     claim_heads = (
-        " JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
+        " CROSS JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
         f"WHERE c.scope_id IN ({scopes}) AND c.read_blocked=0 AND c.suppressed=0 AND v.state='active'"
     )
     cutoff = (datetime.fromisoformat(utc_timestamp(now)) - timedelta(days=14)).isoformat()
@@ -151,7 +154,8 @@ def _manifest_window_specs(scope_ids, now, context=None):
         (
             "decision",
             f"{claim_select}{claim_heads} AND c.kind='decision' AND (c.importance>=4 OR c.pinned=1) "
-            f"AND {unconditional} AND stamp>=? AND {claim_where}",
+            f"AND {unconditional} AND coalesce(v.valid_from,v.recorded_from)>=? LIMIT -1 OFFSET 0) c "
+            f"WHERE {claim_where}",
             _CLAIM_ORDER,
             (scopes_json, cutoff, *claim_params),
         ),
@@ -162,7 +166,7 @@ def _manifest_window_specs(scope_ids, now, context=None):
             f"AND ((c.subject=? AND (v.valid_from IS NULL OR julianday(v.valid_from)<=julianday(?)) "
             f"AND (v.valid_to IS NULL OR julianday(v.valid_to)>julianday(?))) "
             f"OR (c.subject IS NOT ? AND (c.importance>=4 OR c.pinned=1))) "
-            f"AND {unconditional} AND {preference_where}",
+            f"AND {unconditional} LIMIT -1 OFFSET 0) c WHERE {preference_where}",
             _CLAIM_ORDER,
             (scopes_json, owner, now, now, owner, *preference_params),
         ),
@@ -328,16 +332,31 @@ def already_injected(tx, kind: str, ref: str, revision: int) -> bool:
     if kind not in {"claim", "episode", "event", "artifact"}:
         return False
     context = tx.context
+    cutoff = compaction_cutoff(tx, context)
+    entry = session_entry(context)
+    if getattr(tx, "remembers", False):
+        delivered: frozenset[tuple[str, str, int]] = tx.remembered(
+            ("session_brief_injected_full", entry, context.session_id, cutoff),
+            lambda: frozenset(
+                (str(row[0]), str(row[1]), int(row[2]))
+                for row in tx._check().execute(
+                    "SELECT object_kind,object_ref,revision FROM session_brief_injections "
+                    "WHERE entry_id=? AND session_id=? AND delivery_level='full' AND delivery_compacted_seq>=?",
+                    (entry, context.session_id, cutoff),
+                )
+            ),
+        )
+        return (kind, ref, int(revision)) in delivered
     row = (
         tx._check()
         .execute(
             "SELECT delivery_compacted_seq FROM session_brief_injections WHERE entry_id=? AND session_id=? "
             "AND object_kind=? AND object_ref=? AND revision=? AND delivery_level='full'",
-            (session_entry(context), context.session_id, kind, ref, revision),
+            (entry, context.session_id, kind, ref, revision),
         )
         .fetchone()
     )
-    return row is not None and row[0] >= compaction_cutoff(tx, context)
+    return row is not None and row[0] >= cutoff
 
 
 def recall_already_injected(tx, search: SearchContext, candidate: CandidateRef) -> bool:
@@ -629,7 +648,8 @@ def mark_delivered(tx, context, items, now: str, cutoff: int, source: str = "bri
         "delivery_compacted_at,delivery_compacted_seq,source,delivery_level) VALUES(?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(entry_id,session_id,object_kind,object_ref,revision) DO UPDATE SET "
         "delivered_at=excluded.delivered_at,delivery_compacted_at=excluded.delivery_compacted_at,"
-        "delivery_compacted_seq=excluded.delivery_compacted_seq,delivery_level=excluded.delivery_level "
+        "delivery_compacted_seq=excluded.delivery_compacted_seq,delivery_level=excluded.delivery_level,"
+        "notice_marker=NULL "
         "WHERE excluded.delivery_compacted_seq > session_brief_injections.delivery_compacted_seq "
         "OR (excluded.delivery_compacted_seq = session_brief_injections.delivery_compacted_seq "
         "AND (session_brief_injections.delivery_level = 'clue' OR excluded.delivery_level = 'full'))",
@@ -677,14 +697,18 @@ def _host_duplicate(obj, entries, *, pinned: bool = False) -> bool:
 
 
 def _render(tx, search, manifests, intervals, token_limit: int, deliver: bool, clock):
-    """Render at most the per-kind limits, never a partial line."""
+    """Render at most the per-kind limits, never a partial line; flags ``timed_out`` if the deadline expires."""
     items, lines = [], []
     hydration = RetrievalHydration()
     owner = profile_owner(search.trusted_context)
     personal_count = 0
     for kind, limit in _BRIEF_LIMITS.items():
+        if clock.monotonic() >= search.deadline:
+            return [], [], True
         selected = sorted((entry for entry in manifests if entry["kind"] == kind), key=_rank, reverse=True)
         for item in selected:
+            if clock.monotonic() >= search.deadline:
+                return [], [], True
             if sum(found["kind"] == kind for found in items) >= limit:
                 break
             found = _safe_line(tx, search, item, intervals, hydration)
@@ -716,7 +740,7 @@ def _render(tx, search, manifests, intervals, token_limit: int, deliver: bool, c
     handoff.append_brief(
         tx, search.now, items, lines, _HEADING, token_limit, deadline=search.deadline, monotonic=clock.monotonic
     )
-    return items, lines
+    return items, lines, False
 
 
 def record_brief_usage(tx, context, tokens: int, elapsed_ms: int, now: str, cutoff: int) -> None:
@@ -846,19 +870,28 @@ def read_snapshot(  # noqa: PLR0913 - Snapshot borrowers pass their existing clo
         compact = compaction_cutoff(tx, context) > (row[0] if row else 0)
     if (mode == "full" and not compact) or (deliver and not compact and _started(tx, context)):
         return empty
-    items, lines = (
-        ([], [])
-        if mode == "full" or token_limit <= 0
-        else _render(
-            tx,
-            search,
-            _manifest_items(tx._check(), sorted(context.allowed_scope_ids), now, context),
-            private.active_intervals(tx, now),
-            token_limit,
-            deliver and not compact,
-            clock,
-        )
-    )
+    if mode == "full" or token_limit <= 0:
+        items, lines = [], []
+    elif clock.monotonic() >= search.deadline:
+        return {**empty, "delivery_reason": "deadline_exceeded"}
+    else:
+        try:
+            with candidate_sql_cutoff(tx, lambda: clock.monotonic() >= search.deadline, steps=25_000):
+                items, lines, timed_out = _render(
+                    tx,
+                    search,
+                    _manifest_items(tx._check(), sorted(context.allowed_scope_ids), now, context),
+                    private.active_intervals(tx, now),
+                    token_limit,
+                    deliver and not compact,
+                    clock,
+                )
+        except sqlite3.OperationalError as exc:
+            if candidate_sql_interrupted(exc):
+                return {**empty, "delivery_reason": "deadline_exceeded"}
+            raise
+        if timed_out:
+            return {**empty, "delivery_reason": "deadline_exceeded"}
     epoch = tx.memory_epoch()
     compaction = compaction_cutoff(tx, context)
     text = "\n".join([_HEADING, *lines]) if lines else ""
@@ -902,19 +935,28 @@ def validate_prepared(tx, clock, context, brief, *, deadline=None) -> bool:
         tx.memory_epoch() == brief["_epoch"] and marker == brief["_privacy_marker"]
     ):
         return True
-    search = SearchContext("session briefing", "auto", None, (), SearchLimits(), clock.monotonic() + 5, now, context)
-    manifest = {
-        (item["kind"], item["ref"]): item
-        for item in _manifest_items(tx._check(), sorted(context.allowed_scope_ids), now, context)
-    }
-    intervals, hydration = private.active_intervals(tx, now), RetrievalHydration()
-    for item, line in zip(brief["items"], brief["_lines"], strict=True):
-        if item["kind"] == "handoff":
-            continue
-        saved = manifest.get((item["kind"], item["ref"]))
-        found = _safe_line(tx, search, saved, intervals, hydration) if saved else None
-        if found is None or found[2] != line:
+    cutoff_at = clock.monotonic() + 5 if deadline is None else deadline
+    search = SearchContext("session briefing", "auto", None, (), SearchLimits(), cutoff_at, now, context)
+    try:
+        with candidate_sql_cutoff(tx, lambda: clock.monotonic() >= cutoff_at, steps=25_000):
+            manifest = {
+                (item["kind"], item["ref"]): item
+                for item in _manifest_items(tx._check(), sorted(context.allowed_scope_ids), now, context)
+            }
+            intervals, hydration = private.active_intervals(tx, now), RetrievalHydration()
+            for item, line in zip(brief["items"], brief["_lines"], strict=True):
+                if item["kind"] == "handoff":
+                    continue
+                if clock.monotonic() >= cutoff_at:
+                    return False
+                saved = manifest.get((item["kind"], item["ref"]))
+                found = _safe_line(tx, search, saved, intervals, hydration) if saved else None
+                if found is None or found[2] != line:
+                    return False
+    except sqlite3.OperationalError as exc:
+        if candidate_sql_interrupted(exc):
             return False
+        raise
     return True
 
 

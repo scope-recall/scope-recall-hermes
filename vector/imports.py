@@ -148,10 +148,19 @@ def _read_expired() -> int:
 def _sqlite_page(path: Path, offset: int, limit: int, dimensions: int, table: str) -> tuple[list[dict], str]:
     with closing(connect_readonly_sqlite(path, timeout=_read_timeout(), row_factory=sqlite3.Row)) as conn:
         conn.set_progress_handler(_read_expired, 1000)
-        meta = dict(conn.execute("SELECT key,value FROM vector_meta"))
-        if int(meta.get("dimensions", 0)) != dimensions or meta.get("table_name") != table:
-            raise VectorStoreCompatibilityError("legacy SQLite generation identity mismatch")
-        rows = conn.execute("SELECT * FROM vector_records ORDER BY rowid LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+        try:
+            meta = dict(conn.execute("SELECT key,value FROM vector_meta"))
+            if int(meta.get("dimensions", 0)) != dimensions or meta.get("table_name") != table:
+                raise VectorStoreCompatibilityError("legacy SQLite generation identity mismatch")
+            rows = conn.execute(
+                "SELECT * FROM vector_records ORDER BY rowid LIMIT ? OFFSET ?", (limit, offset)
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT or "interrupted" in str(exc).lower():
+                raise TimeoutError("vector import deadline exhausted") from None
+            raise
+        finally:
+            conn.set_progress_handler(None, 0)
         result = []
         for item in rows:
             _read_timeout()
@@ -247,12 +256,30 @@ def import_page(store, *, visible: Callable[[dict], bool], max_rows: int = 512) 
         name, offset, phase, detail = state["source"], state["watermark"], state["state"], state["detail"]
         backend, raw_path = name.split(":", 1)
         try:
+            _read_timeout()
             if backend not in {"sqlite", "lance"}:
                 raise FileNotFoundError("legacy vector input is missing")
             method = _sqlite_page if backend == "sqlite" else _lance_page
             rows, fingerprint = method(Path(raw_path), offset, max_rows, store.dimensions, store.table_name)
             store._execute("BEGIN IMMEDIATE")
             return _commit_page(store, name, offset, phase, detail, rows, fingerprint, visible)
+        except TimeoutError:
+            if conn.in_transaction:
+                conn.rollback()
+            left = remaining_seconds()
+            if left is not None and left <= 0:
+                return {"outcome": "yielded", "rows": 0}
+            try:
+                store._execute("BEGIN IMMEDIATE")
+                store._execute(
+                    "UPDATE vector_imports SET last_error=?,retry_after=? WHERE source=?",
+                    ("TimeoutError", time.time() + CAPABILITY_RECHECK.delay(), name),
+                )
+                conn.commit()
+            except sqlite3.Error:
+                if conn.in_transaction:
+                    conn.rollback()
+            return {"outcome": "unreadable", "error": "TimeoutError", "rows": 0}
         except Exception as exc:  # noqa: BLE001 - import failures retain their input and durable cursor.
             if conn.in_transaction:
                 conn.rollback()

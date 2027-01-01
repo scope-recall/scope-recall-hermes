@@ -139,8 +139,10 @@ class RecallRequest(TypedDict):
     protocol_version: Literal["1.1"]
     request_id: str
     query: str
-    mode: Literal["auto", "current", "history", "as_of", "method"]
+    mode: Literal["auto", "current", "history", "as_of", "method", "overview"]
     as_of: NotRequired[str]
+    since: NotRequired[str]
+    until: NotRequired[str]
     max_items: int
     budget_tokens: int
     focus_refs: NotRequired[list[str]]
@@ -323,7 +325,7 @@ _MODEL_REQUESTS = frozenset(
     }
 )
 #: The instants a model writes into a request, rewritten to UTC before validation.
-_MODEL_INSTANTS = {"recall_request": ("as_of",), "revise_request": ("valid_from",)}
+_MODEL_INSTANTS = {"recall_request": ("as_of", "since", "until"), "revise_request": ("valid_from",)}
 _ORIGINS = frozenset(get_args(Origin))
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 MAX_DEPTH = 32
@@ -538,6 +540,14 @@ def _check_recall_packet(payload: dict) -> None:
         raise ContractError("INPUT_INVALID", "memory_epoch")
 
 
+def _check_recall_request(payload: dict) -> None:
+    since, until, as_of = payload.get("since"), payload.get("until"), payload.get("as_of")
+    if since is not None and until is not None and datetime.fromisoformat(since) > datetime.fromisoformat(until):
+        raise ContractError("INPUT_INVALID", "since")
+    if since is not None and as_of is not None and datetime.fromisoformat(since) > datetime.fromisoformat(as_of):
+        raise ContractError("INPUT_INVALID", "since")
+
+
 def _check_forget_request(payload: dict) -> None:
     if not set(payload["expected_revisions"]) <= set(payload["target_refs"]):
         raise ContractError("INPUT_INVALID", "expected_revisions")
@@ -579,6 +589,7 @@ def _check_reference_resolutions(payload: dict, *, indexed_errors: bool) -> None
 #: Cross-field rules JSON Schema cannot express, keyed by schema name.
 _CROSS_FIELD_CHECKS = {
     "source_event": _check_source_event,
+    "recall_request": _check_recall_request,
     "recall_packet": _check_recall_packet,
     "profile_view": lambda payload: _validate_read_view_honesty(payload, items=_profile_view_items(payload)),
     "entity_view": lambda payload: _validate_read_view_honesty(payload, items=payload.get("statements") or []),

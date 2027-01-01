@@ -60,11 +60,14 @@ def _day() -> str:
 _UNKNOWN_SUFFIX = "_usage_unknown_reserved"
 
 
-def _retained_records(db: sqlite3.Connection, day: str, before_ns: int | None = None) -> list[dict]:
-    """Settled uncertain subscription calls for one UTC day; in-flight calls are excluded."""
+def _retained_records(
+    db: sqlite3.Connection, day: str, before_ns: int | None = None, *, include_abandoned: bool = False
+) -> list[dict]:
+    """Settled uncertain subscription calls for one UTC day; in-flight calls require ``include_abandoned``."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='codex_subscription_requests'").fetchone():
         return []
     cutoff = " AND started_ns < ?" if before_ns is not None else ""
+    status_clause = "(status GLOB ? OR status = 'reserved_before_spawn')" if include_abandoned else "status GLOB ?"
     values = (day, "*" + _UNKNOWN_SUFFIX) + (() if before_ns is None else (before_ns,))
     keys = ("id", "model", "status", "started_ns", "input_tokens", "output_tokens")
     return [
@@ -72,7 +75,7 @@ def _retained_records(db: sqlite3.Connection, day: str, before_ns: int | None = 
         for row in db.execute(
             "SELECT id,model,status,started_ns,COALESCE(actual_input,reserved_input),"
             "COALESCE(actual_output,reserved_output) FROM codex_subscription_requests "
-            "WHERE day=? AND status GLOB ?" + cutoff + " ORDER BY id",
+            f"WHERE day=? AND {status_clause}{cutoff} ORDER BY id",
             values,
         )
     ]
@@ -163,7 +166,9 @@ class SubscriptionBudgetLedger:
             )
             return breach
 
-    def release_unknown_reservations(self, *, before_ns: int, apply: bool = False) -> dict:
+    def release_unknown_reservations(
+        self, *, before_ns: int, apply: bool = False, include_abandoned: bool = False
+    ) -> dict:
         """Preview or release old uncertain tokens today, keeping call counts and history."""
         if type(before_ns) is not int or before_ns < 0:
             raise ValueError("invalid_before")
@@ -175,12 +180,17 @@ class SubscriptionBudgetLedger:
         with closing(opener) as db, db:
             db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
             day = _day()
-            records = _retained_records(db, day, before_ns)
+            records = _retained_records(db, day, before_ns, include_abandoned=include_abandoned)
             if apply:
                 db.executemany(
                     "UPDATE codex_subscription_requests SET actual_input=0,actual_output=0,status=? WHERE id=?",
                     (
-                        (row["status"][: -len(_UNKNOWN_SUFFIX)] + "_usage_unknown_released_by_operator", row["id"])
+                        (
+                            "abandoned_before_spawn_released_by_operator"
+                            if row["status"] == "reserved_before_spawn"
+                            else row["status"][: -len(_UNKNOWN_SUFFIX)] + "_usage_unknown_released_by_operator",
+                            row["id"],
+                        )
                         for row in records
                     ),
                 )

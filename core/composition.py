@@ -6,6 +6,7 @@ import math
 import threading
 import time
 import uuid
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
 from typing import TYPE_CHECKING, Any, Literal, Protocol, overload
@@ -558,6 +559,22 @@ class MemoryCore:
                 search_context = resolve_query_context(tx, search_context, self.clock)
         return search_context, fence, mode, marker
 
+    def _recall_release_check_split(
+        self, context: TrustedContext, fence, private_marker: int | None, *, check_entry: bool
+    ) -> tuple[bool, bool, str | None]:
+        """Fallback path when entry check is omitted or ``_recall_private_state`` is overridden."""
+        try:
+            if check_entry and self._entry_blocked(context, fence):
+                return True, False, None
+            mode = self._recall_private_state(context, after=private_marker)[0]
+            return False, False, mode
+        except ContractError as exc:
+            if exc.code != "DEADLINE_EXCEEDED":
+                raise
+            return False, True, None
+        except TimeoutError:
+            return False, True, None
+
     def _recall_release_check(
         self, context: TrustedContext, fence, private_marker: int | None, *, check_entry: bool
     ) -> tuple[bool, bool, str | None]:
@@ -565,16 +582,7 @@ class MemoryCore:
         from .entry_control import entry_changed
 
         if not check_entry or "_recall_private_state" in self.__dict__:
-            if check_entry:
-                try:
-                    if self._entry_blocked(context, fence):
-                        return True, False, None
-                except ContractError as exc:
-                    if exc.code != "DEADLINE_EXCEEDED":
-                        raise
-                    return False, True, None
-            mode = self._recall_private_state(context, after=private_marker)[0]
-            return False, False, mode
+            return self._recall_release_check_split(context, fence, private_marker, check_entry=check_entry)
         now = utc_timestamp(self.clock.utc_now())
         try:
             with self.storage.read(context, remaining_seconds=self.config.write_timeout_seconds) as tx:
@@ -582,12 +590,19 @@ class MemoryCore:
                     return True, False, None
                 state = private.recall_state(tx, context, now, after=private_marker)
                 trace = CURRENT_TRACE.get()
-                if trace is not None and trace.enabled and private_marker is not None and state[1] > private_marker:
-                    if private.rules_changed(tx, context, after=private_marker, modes=private.MODES)[0]:
-                        trace.enabled = False
+                if (
+                    trace is not None
+                    and trace.enabled
+                    and private_marker is not None
+                    and state[1] > private_marker
+                    and private.rules_changed(tx, context, after=private_marker, modes=private.MODES)[0]
+                ):
+                    trace.enabled = False
         except ContractError as exc:
             if exc.code != "DEADLINE_EXCEEDED":
                 raise
+            return False, True, None
+        except TimeoutError:
             return False, True, None
         return False, False, state[0]
 
@@ -700,42 +715,45 @@ class MemoryCore:
         """Read-only categorized current-fact profile for one explicit subject."""
         from .read_views import paused_view, read_profile
 
-        entry = self._entry_fence(context)
-        if self._entry_blocked(context, entry):
-            return paused_view(context, request)
-        marker = self._private_read_refusal(context)
-        result = read_profile(self.storage, self.clock, context, request)
-        if self._entry_blocked(context, entry):
-            return paused_view(context, request)
-        self._private_read_refusal(context, after=marker)
-        return result
+        with self._read_session():
+            entry = self._entry_fence(context)
+            if self._entry_blocked(context, entry):
+                return paused_view(context, request)
+            marker = self._private_read_refusal(context)
+            result = read_profile(self.storage, self.clock, context, request)
+            if self._entry_blocked(context, entry):
+                return paused_view(context, request)
+            self._private_read_refusal(context, after=marker)
+            return result
 
     def trace(self, context: TrustedContext, request, *, deadline_seconds=5.0):
         from .trace import paused_trace, read_trace
 
-        entry = self._entry_fence(context)
-        if self._entry_blocked(context, entry):
-            return paused_trace(self, context, request)
-        marker = self._private_read_refusal(context)
-        result = read_trace(self.storage, self.clock, context, request, seconds=deadline_seconds)
-        if self._entry_blocked(context, entry):
-            return paused_trace(self, context, request)
-        self._private_read_refusal(context, after=marker)
-        return result
+        with self._read_session():
+            entry = self._entry_fence(context)
+            if self._entry_blocked(context, entry):
+                return paused_trace(self, context, request)
+            marker = self._private_read_refusal(context)
+            result = read_trace(self.storage, self.clock, context, request, seconds=deadline_seconds)
+            if self._entry_blocked(context, entry):
+                return paused_trace(self, context, request)
+            self._private_read_refusal(context, after=marker)
+            return result
 
     def entity(self, context: TrustedContext, request):
         """Read-only exact one-hop entity probe or related-statement view."""
         from .read_views import paused_view, read_entity
 
-        entry = self._entry_fence(context)
-        if self._entry_blocked(context, entry):
-            return paused_view(context, request, entity=True)
-        marker = self._private_read_refusal(context)
-        result = read_entity(self.storage, self.clock, context, request)
-        if self._entry_blocked(context, entry):
-            return paused_view(context, request, entity=True)
-        self._private_read_refusal(context, after=marker)
-        return result
+        with self._read_session():
+            entry = self._entry_fence(context)
+            if self._entry_blocked(context, entry):
+                return paused_view(context, request, entity=True)
+            marker = self._private_read_refusal(context)
+            result = read_entity(self.storage, self.clock, context, request)
+            if self._entry_blocked(context, entry):
+                return paused_view(context, request, entity=True)
+            self._private_read_refusal(context, after=marker)
+            return result
 
     def record_event(
         self,
@@ -965,6 +983,11 @@ class MemoryCore:
                 search_context = replace(search_context, query=topic, original_prompt=search_context.query)
         return search_context, effective_deadline
 
+    def _read_session(self) -> AbstractContextManager[Any]:
+        if isinstance(self.storage, SQLiteStorage):
+            return self.storage.read_session()
+        return nullcontext()
+
     @logged_recall
     def recall(  # noqa: PLR0913 - trusted request options are discovered by host adapters.
         self,
@@ -998,28 +1021,31 @@ class MemoryCore:
                 actor_context if invocation_context == "primary" and actor_context is not None else invocation_context,
             ),
         )
-        search_context, fence, mode, private_marker = self._recall_entry(search_context)
-        if mode == "paused":
-            return RetrievalResult((), (), None, ("entry_state:paused",), request_id=search_context.request_id)
-        if mode == "full":
-            return RetrievalResult(
-                (), (), None, ("private_mode:full",), "unknown", "unknown", request_id=search_context.request_id
+        with self._read_session():
+            search_context, fence, mode, private_marker = self._recall_entry(search_context)
+            if mode == "paused":
+                return RetrievalResult((), (), None, ("entry_state:paused",), request_id=search_context.request_id)
+            if mode == "full":
+                return RetrievalResult(
+                    (), (), None, ("private_mode:full",), "unknown", "unknown", request_id=search_context.request_id
+                )
+            result = self.recall_pipeline.search(search_context)
+            blocked, timed_out, final_private = self._recall_release_check(
+                context, fence, private_marker, check_entry=True
             )
-        result = self.recall_pipeline.search(search_context)
-        blocked, timed_out, final_private = self._recall_release_check(context, fence, private_marker, check_entry=True)
-        if timed_out:
-            return RetrievalResult(
-                (), (), None, ("deadline_exceeded_release_fence",), request_id=search_context.request_id
-            )
-        if blocked:
-            return RetrievalResult((), (), None, ("entry_state:paused",), request_id=search_context.request_id)
-        if final_private is not None and (trace := CURRENT_TRACE.get()) is not None:
-            trace.enabled = False
-        if final_private == "full":
-            return RetrievalResult(
-                (), (), None, ("private_mode:full",), "unknown", "unknown", request_id=search_context.request_id
-            )
-        return result
+            if timed_out:
+                return RetrievalResult(
+                    (), (), None, ("deadline_exceeded_release_fence",), request_id=search_context.request_id
+                )
+            if blocked:
+                return RetrievalResult((), (), None, ("entry_state:paused",), request_id=search_context.request_id)
+            if final_private is not None and (trace := CURRENT_TRACE.get()) is not None:
+                trace.enabled = False
+            if final_private == "full":
+                return RetrievalResult(
+                    (), (), None, ("private_mode:full",), "unknown", "unknown", request_id=search_context.request_id
+                )
+            return result
 
     @logged_recall
     def recall_packet(  # noqa: PLR0913 - trusted request options are discovered by host adapters.
@@ -1062,64 +1088,66 @@ class MemoryCore:
                 actor_context if invocation_context == "primary" and actor_context is not None else invocation_context,
             ),
         )
-        search_context, fence, mode, private_marker = self._recall_entry(search_context)
-        if mode == "paused":
-            return self._paused_recall_packet(search_context)
-        if mode == "full":
-            # Before the vector channel, so a full interval makes no query embedding
-            # request and reaches no provider.
-            return self._private_recall_packet(search_context)
-        try:
-            # A malformed optional host snapshot must not prevent an ordinary recall.
-            validate_host_memory_entries(host_memory_entries)
-            entries = (
-                host_memory_entries
-                if isinstance(host_memory_entries, frozenset)
-                else frozenset(normalized_statement(item) for item in host_memory_entries)
-            )
-        except Exception:  # noqa: BLE001 - optional host deduplication must not stop recall
-            entries = frozenset()
-        search_context = replace(search_context, packet_selection=True, host_memory_entries=entries)
-        result = self.recall_pipeline.search(search_context)
-        compiler = self.recall_packet_compiler
-        # Keep the compiler on the pipeline's current read boundary.  Tests
-        # and controlled deployments may replace the injected reader with a
-        # barrier/failure port; compiling through the stale constructor-time
-        # reader would bypass that port's release fence.
-        if compiler.storage_reader is not self.recall_pipeline.storage_reader:
-            from .recall_packet import RecallPacketCompiler
+        with self._read_session():
+            search_context, fence, mode, private_marker = self._recall_entry(search_context)
+            if mode == "paused":
+                return self._paused_recall_packet(search_context)
+            if mode == "full":
+                # Before the vector channel, so a full interval makes no query embedding
+                # request and reaches no provider.
+                return self._private_recall_packet(search_context)
+            try:
+                # A malformed optional host snapshot must not prevent an ordinary recall.
+                validate_host_memory_entries(host_memory_entries)
+                entries = (
+                    host_memory_entries
+                    if isinstance(host_memory_entries, frozenset)
+                    else frozenset(normalized_statement(item) for item in host_memory_entries)
+                )
+            except Exception:  # noqa: BLE001 - optional host deduplication must not stop recall
+                entries = frozenset()
+            search_context = replace(search_context, packet_selection=True, host_memory_entries=entries)
+            result = self.recall_pipeline.search(search_context)
+            compiler = self.recall_packet_compiler
+            # Keep the compiler on the pipeline's current read boundary.  Tests
+            # and controlled deployments may replace the injected reader with a
+            # barrier/failure port; compiling through the stale constructor-time
+            # reader would bypass that port's release fence.
+            if compiler.storage_reader is not self.recall_pipeline.storage_reader:
+                from .recall_packet import RecallPacketCompiler
 
-            compiler = RecallPacketCompiler(
-                self.recall_pipeline.storage_reader,
-                diagnostics=self.recall_diagnostics,
-                clock=self.clock,
+                compiler = RecallPacketCompiler(
+                    self.recall_pipeline.storage_reader,
+                    diagnostics=self.recall_diagnostics,
+                    clock=self.clock,
+                )
+            packet = compiler.compile(
+                result.release_context(search_context),
+                result,
+                self.storage,
             )
-        packet = compiler.compile(
-            result.release_context(search_context),
-            result,
-            self.storage,
-        )
-        blocked, timed_out, final_private = self._recall_release_check(
-            context, fence, private_marker, check_entry=bool(packet["items"])
-        )
-        if timed_out:
-            packet = self._paused_recall_packet(search_context)
-            packet["gaps"] = ["deadline_exceeded_release_fence"]
+            blocked, timed_out, final_private = self._recall_release_check(
+                context, fence, private_marker, check_entry=bool(packet["items"])
+            )
+            if timed_out:
+                packet = self._paused_recall_packet(search_context)
+                packet["status"] = "unavailable"
+                packet["gaps"] = ["deadline_exceeded_release_fence"]
+                return packet
+            if blocked:
+                return self._paused_recall_packet(search_context)
+            validate_payload("recall_packet", dict(packet))
+            if final_private is not None and (trace := CURRENT_TRACE.get()) is not None:
+                trace.enabled = False
+            if final_private == "full":
+                return self._private_recall_packet(search_context)
+            # A packet remains bound to the entry snapshot that produced it.  The
+            # bounded sidecar keeps the public packet schema unchanged.
+            with self._packet_fences_lock:
+                self._packet_fences[id(packet)] = (packet, context.binding.installation_id, fence)
+                while len(self._packet_fences) > 128:
+                    self._packet_fences.pop(next(iter(self._packet_fences)))
             return packet
-        if blocked:
-            return self._paused_recall_packet(search_context)
-        validate_payload("recall_packet", dict(packet))
-        if final_private is not None and (trace := CURRENT_TRACE.get()) is not None:
-            trace.enabled = False
-        if final_private == "full":
-            return self._private_recall_packet(search_context)
-        # A packet remains bound to the entry snapshot that produced it.  The
-        # bounded sidecar keeps the public packet schema unchanged.
-        with self._packet_fences_lock:
-            self._packet_fences[id(packet)] = (packet, context.binding.installation_id, fence)
-            while len(self._packet_fences) > 128:
-                self._packet_fences.pop(next(iter(self._packet_fences)))
-        return packet
 
     def _packet_fence_if_current(self, context: TrustedContext, packet):
         from .entry_control import context_fence, entry_changed

@@ -88,7 +88,7 @@ def _score_block(part, query, coarse_query, begin, end, target) -> None:
     """Compute one disjoint read-only mapped block under its copied request context."""
     check_deadline()
     if len(coarse_query) < len(query):
-        found = np.einsum("ij,j->i", part.coarse[begin:end], coarse_query, dtype=np.float32, optimize=False)
+        found = np.einsum("ij,j->i", part.coarse[begin:end], coarse_query, dtype=np.float32, optimize=True)
     else:
         found = 1.0 - _distances(part.raw[begin:end], query, "cosine", norms=part.norms[begin:end])
     if not np.isfinite(found).all():

@@ -21,6 +21,7 @@ from .claims import (
 )
 from .delete_storage import canonical
 from .importance import record_importance
+from .retractions import record_safety_retraction
 from .review_policy import publication_qualification
 from .summary_validity import is_conversation_summary
 from .visibility import allowed, allowed_refs
@@ -123,7 +124,7 @@ def _claim_version(row) -> ClaimVersion:
 
 
 def _project_claim(tx, version, *, now, advance_head):
-    """Queue ordinary fact projections; grounded summaries already own their rebuildable representation."""
+    """Queue ordinary fact projections; grounded summaries and observations embed without summary invalidation."""
     if not advance_head:
         return
     conn = tx._check(write=True)
@@ -133,6 +134,28 @@ def _project_claim(tx, version, *, now, advance_head):
             "UPDATE claim_versions SET entity_resolved=1 WHERE claim_id=? AND revision=?",
             (version.ref, version.revision),
         )
+        # Obsolete prior unleased embed jobs when a summary or observation is revised or retracted.
+        conn.execute(
+            "UPDATE work_items SET state='obsolete' WHERE subject_ref=? AND work_type='embed' "
+            "AND state IN ('pending','leased') AND NOT lease_token>0",
+            (version.ref,),
+        )
+        if version.state == "active" and version.reason not in {"summary_pending", "reflection_pending"}:
+            skip_incomplete_summary = is_conversation_summary(version) and bool(
+                conn.execute(
+                    "SELECT 1 FROM summary_parts p JOIN summary_groups g "
+                    "ON g.group_key=p.group_key WHERE p.claim_ref=? AND g.state!='complete' LIMIT 1",
+                    (version.ref,),
+                ).fetchone()
+            )
+            if not skip_incomplete_summary:
+                context = (version.ref, version.revision, version.scope_id, version.project_id, version.branch_id, now)
+                conn.execute(
+                    "INSERT INTO work_items(work_type,subject_ref,subject_revision,scope_id,project_id,branch_id,"
+                    "available_at) VALUES ('embed',?,?,?,?,?,?) ON CONFLICT(work_type,subject_ref,subject_revision) "
+                    "DO NOTHING",
+                    context,
+                )
         return
     conn.execute(
         "UPDATE summary_groups SET state='waiting' WHERE group_key IN ("
@@ -155,11 +178,12 @@ def _project_claim(tx, version, *, now, advance_head):
             "VALUES ('rebuild_projection',?,?,?,?,?,?)",
             context,
         )
-    conn.execute(
-        "INSERT INTO work_items(work_type,subject_ref,subject_revision,scope_id,project_id,branch_id,available_at) "
-        "VALUES ('embed',?,?,?,?,?,?) ON CONFLICT(work_type,subject_ref,subject_revision) DO NOTHING",
-        context,
-    )
+    if version.state != "retracted":
+        conn.execute(
+            "INSERT INTO work_items(work_type,subject_ref,subject_revision,scope_id,project_id,branch_id,available_at) "
+            "VALUES ('embed',?,?,?,?,?,?) ON CONFLICT(work_type,subject_ref,subject_revision) DO NOTHING",
+            context,
+        )
     from .entity_names import index_claim
 
     index_claim(tx, version)
@@ -459,6 +483,37 @@ class Claims:
         )
         return {tuple(json.loads(row[0])) for row in rows}
 
+    def list_profile_refs(self, subjects: tuple[str, ...], *, limit: int = 200) -> tuple[str, ...]:
+        """Return profile-eligible active/disputed claim refs across ``subjects`` ordered by salience."""
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ContractError("INPUT_INVALID", "claim_limit")
+        if not subjects:
+            return ()
+        ctx = self._tx.context
+        scopes = sorted(ctx.allowed_scope_ids)
+        scope_marks = ",".join("?" for _ in scopes)
+        subj_marks = ",".join("?" for _ in subjects)
+        return tuple(
+            r[0]
+            for r in self._tx._check().execute(
+                "SELECT c.claim_id FROM claims c "
+                "JOIN claim_versions v ON v.claim_id=c.claim_id AND v.revision=c.current_revision "
+                f"WHERE c.scope_id IN ({scope_marks}) AND c.read_blocked=0 AND c.suppressed=0 "
+                "AND NOT EXISTS(SELECT 1 FROM object_blocks b "
+                "WHERE b.object_kind='claim' AND b.object_ref=c.claim_id AND (b.read_blocked=1 OR b.suppressed=1)) "
+                "AND NOT EXISTS(SELECT 1 FROM restored_absence_blocks a "
+                "WHERE a.object_kind='claim' AND a.object_ref=c.claim_id) "
+                "AND (c.project_id IS NULL OR c.project_id=?) AND (c.branch_id IS NULL OR c.branch_id=?) "
+                f"AND c.subject IN ({subj_marks}) "
+                "AND c.kind IN ('fact','preference','constraint','decision','intention') "
+                "AND (v.state!='retracted' OR v.valid_from IS NOT NULL) "
+                "AND EXISTS(SELECT 1 FROM claim_versions va "
+                "WHERE va.claim_id=c.claim_id AND va.state IN ('active','disputed')) "
+                "ORDER BY c.pinned DESC, c.importance DESC, v.recorded_from DESC, c.claim_id LIMIT ?",
+                (*scopes, ctx.project_id, ctx.branch_id, *subjects, limit),
+            )
+        )
+
     def list_refs(
         self,
         *,
@@ -500,7 +555,7 @@ class Claims:
                 "(project_id IS NULL OR project_id=?)",
                 "(branch_id IS NULL OR branch_id=?)",
             ]
-            params: list[object] = [*scopes, ctx.project_id, ctx.branch_id]
+            params = [*scopes, ctx.project_id, ctx.branch_id]
             for name, value in (("subject", subject), ("predicate", predicate), ("kind", kind)):
                 if value is not None:
                     filters.append(f"{name}=?")
@@ -833,7 +888,11 @@ class Claims:
             if not allow_historical:
                 self.require_live_source(source.ref, source.revision)
             if source.suppressed:
-                conn.execute("UPDATE claims SET suppressed=1 WHERE claim_id=?", (ref,))
+                updated = conn.execute(
+                    "UPDATE claims SET suppressed=1 WHERE claim_id=? AND suppressed=0", (ref,)
+                ).rowcount
+                if updated and revision > 1:
+                    record_safety_retraction(conn, (scope_id,))
             lineage.link(
                 conn,
                 "claim",

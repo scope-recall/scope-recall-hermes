@@ -379,7 +379,10 @@ def _replace_version_terms(conn, refs: tuple[str, ...], *, remove: bool) -> tupl
     if not remove:
         rows = conn.execute(
             "SELECT v.claim_id,v.payload_json FROM json_each(?) r CROSS JOIN claims c ON c.claim_id=r.value "
-            "CROSS JOIN claim_versions v ON v.claim_id=c.claim_id WHERE c.kind!='alias' AND c.read_blocked=0",
+            "CROSS JOIN claim_versions v ON v.claim_id=c.claim_id "
+            "WHERE c.kind!='alias' AND c.read_blocked=0 "
+            "AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='claim' "
+            "AND b.object_ref=c.claim_id AND b.read_blocked=1)",
             (encoded,),
         )
         for ref, raw in rows:
@@ -420,7 +423,7 @@ def _claim_projection(rows) -> tuple[list, list]:
     for row in rows:
         if row[4] == "alias" or row[5]:
             continue
-        heads.append((row[0], int(row[6]), utc_timestamp(row[7]) if row[6] else ""))
+        heads.append((row[0], int(row[6]), utc_timestamp(row[7]) if row[7] is not None else ""))
         subject = {term for term in lexical_terms(str(row[1])) if len(term) > 1}
         parts = [str(part or "") for part in row[1:4]]
         raw_conditions = json.loads(row[8]) if isinstance(row[8], str) else ()
@@ -455,6 +458,24 @@ def index_claim(conn, claim_id: str) -> None:
     """
     rows = conn.execute(_CLAIM_HEAD + "WHERE c.claim_id=?", (claim_id,)).fetchall()
     _replace_claim_terms(conn, (claim_id,), *_claim_projection(rows))
+
+
+def reconcile_dirty_claims(conn, *, limit: int = 250) -> int:
+    """Re-project a bounded batch of dirty claims and clear their dirty markers atomically."""
+    if type(limit) is not int or limit < 1:
+        raise ValueError("positive dirty-claim limit required")
+    dirty = tuple(
+        str(row[0])
+        for row in conn.execute("SELECT claim_id FROM claim_lexical_dirty ORDER BY claim_id LIMIT ?", (limit,))
+    )
+    if not dirty:
+        return 0
+    rows = conn.execute(
+        _CLAIM_HEAD + f"WHERE c.claim_id IN ({','.join('?' for _ in dirty)})",
+        dirty,
+    ).fetchall()
+    _replace_claim_terms(conn, dirty, *_claim_projection(rows))
+    return len(dirty)
 
 
 def claim_backfill_pending(conn) -> bool:
@@ -501,6 +522,7 @@ __all__ = [
     "document_frequency",
     "forget_claim",
     "index_claim",
+    "reconcile_dirty_claims",
     "forget",
     "index_terms",
     "source_id",

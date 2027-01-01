@@ -42,7 +42,7 @@ import re
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Mapping
 
 from .language_resources import language_rules
@@ -263,6 +263,7 @@ _MAX_DAY_MENTIONS = _TIME_RULES["_MAX_DAY_MENTIONS"]
 _RELATIVE_EN = _TIME_RULES["_RELATIVE_EN"]
 _EN_PARTS_OF_DAY = _TIME_RULES["_EN_PARTS_OF_DAY"]
 _PERIODS = _TIME_RULES["_PERIODS"]
+_YEAR_ALONE = _TIME_RULES["_YEAR_ALONE"]
 _CONTEXTUAL_OCCASION = _TIME_RULES["_CONTEXTUAL_OCCASION"]
 
 
@@ -296,16 +297,23 @@ class QueryTime:
 
 
 def _stamp(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _day_window(day: date, zone: tzinfo | None) -> tuple[str, str]:
-    start, end = datetime.combine(day, time(0)), datetime.combine(day + timedelta(days=1), time(0))
-    if zone is None:
-        # The machine's rules for that day, as its recalled times are rendered: today's offset would move every
-        # day on the other side of a daylight-saving change by an hour.
-        return _stamp(start.astimezone()), _stamp(end.astimezone())
-    return _stamp(start.replace(tzinfo=zone)), _stamp(end.replace(tzinfo=zone))
+    start = datetime.combine(day, time(0))
+    try:
+        end = datetime.combine(day + timedelta(days=1), time(0))
+    except OverflowError:
+        end = datetime.combine(date.max, time(23, 59, 59, 999999))
+    try:
+        if zone is None:
+            # The machine's rules for that day, as its recalled times are rendered: today's offset would move every
+            # day on the other side of a daylight-saving change by an hour.
+            return _stamp(start.astimezone()), _stamp(end.astimezone())
+        return _stamp(start.replace(tzinfo=zone)), _stamp(end.replace(tzinfo=zone))
+    except (OverflowError, OSError, ValueError):
+        return _stamp(start.replace(tzinfo=UTC)), _stamp(end.replace(tzinfo=UTC))
 
 
 @dataclass(frozen=True)
@@ -399,12 +407,71 @@ def _period(name: str, today: date) -> tuple[date, date]:
         "this_week": (monday, today),
         "last_month": ((month - timedelta(days=1)).replace(day=1), month - timedelta(days=1)),
         "this_month": (month, today),
+        "this_year": (date(today.year, 1, 1), today),
+        "last_year": (date(today.year - 1, 1, 1), date(today.year - 1, 12, 31)),
+        "past_year": (_subtract_months(today, 12), today),
+        "half_year": (_subtract_months(today, 6), today),
     }[name]
+
+
+def _year_span(match: re.Match[str], today: date) -> tuple[date | None, date | None]:
+    zh_year = match.group("year")
+    en_year = match.group("en_year")
+    raw = zh_year or en_year
+    if not raw:
+        return None, None
+    year = int(raw)
+    min_year = _EARLIEST.year if zh_year else 2005
+    if year > today.year or year < min_year:
+        return None, None
+    first = max(date(year, 1, 1), _EARLIEST)
+    last = min(date(year, 12, 31), today)
+    return (first, last) if first <= last else (None, None)
+
+
+_REL_YEAR_MONTH_ZH = re.compile(
+    r"(?P<rel>今年|去年)\s*(?P<month>\d{1,2})\s*月(?:\s*(?P<day>\d{1,2})\s*[日号](?!\d)|份?)"
+)
+_MONTH_RANGE_TAIL_ZH = re.compile(r"\s*(?:到|至|~|～|-|—|–)\s*(?P<month>\d{1,2})\s*月(?:份)?(?!\s*\d)")
+
+
+def _month_range_end(year: int, start_month: int, text: str, pos: int) -> tuple[int, date | None]:
+    """Extend a year-anchored Chinese month ('去年9月到12月', '2025年3月到6月') across its end month."""
+    tail = _MONTH_RANGE_TAIL_ZH.match(text, pos)
+    if tail is None:
+        return pos, None
+    end_month = int(tail.group("month"))
+    if not 1 <= end_month <= 12:
+        return pos, None
+    end_year = year if end_month >= start_month else year + 1
+    end_first = _calendar_day(end_year, end_month, 1)
+    if end_first is None:
+        return pos, None
+    return tail.end(), end_first.replace(day=calendar.monthrange(end_year, end_month)[1])
 
 
 def _dates(text: str, today: date, *, scope: bool) -> Iterator[_Named]:
     """The days the text writes as dates (``_DATE_FORMS``), each with the end of a range written after it; with
     ``scope``, also a date a Latin word runs into (``_ISO_DATE``)."""
+    for match in _REL_YEAR_MONTH_ZH.finditer(text):
+        year = today.year if match.group("rel") == "今年" else today.year - 1
+        month = int(match.group("month"))
+        if not 1 <= month <= 12:
+            continue
+        raw_day = match.group("day")
+        if raw_day is not None:
+            first = _calendar_day(year, month, int(raw_day))
+            end = _RANGE_TAIL.match(text, match.end())
+            if end is None:
+                yield _Named(match.span(), first, first, True)
+            else:
+                yield _Named((match.start(), end.end()), *_range_of(first, end), False)
+        else:
+            first = _calendar_day(year, month, 1)
+            if first is not None:
+                end_pos, range_last = _month_range_end(year, month, text, match.end())
+                last = range_last if range_last is not None else first.replace(day=calendar.monthrange(year, month)[1])
+                yield _Named((match.start(), end_pos), first, last, False)
     for pattern, tail in _DATE_FORMS:
         for match in pattern.finditer(text):
             before = text[match.start() - 1 : match.start()]
@@ -456,12 +523,25 @@ _AGO_ZH = re.compile(
     r"(?:个)?(?P<unit>天|日|周|星期|礼拜|月)前"
     r"(?:的?\s*(?:周|星期|礼拜)(?P<weekday>[一二三四五六日天]))?"
 )
+_RECENT_MONTHS_ZH = re.compile(
+    r"(?:最近|过去|(?<![附临接靠最贴拉亲远])近)\s*(?:(?P<count>[一二两三四五六七八九十]|\d{1,2})|(?P<few>好?几))\s*个月"
+)
+_RECENT_MONTHS_EN = re.compile(
+    r"(?<![a-z])(?:over\s+the\s+)?(?:past|last)\s+"
+    r"(?:(?P<count>a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})|(?P<few>few|several))"
+    r"\s+months?(?![a-z])",
+    re.I,
+)
 
 
 def _subtract_months(today: date, months: int) -> date:
     total = today.year * 12 + (today.month - 1) - months
+    if total < 12:
+        return date.min
     year, month = divmod(total, 12)
     month += 1
+    if year < 1:
+        return date.min
     day = min(today.day, calendar.monthrange(year, month)[1])
     return date(year, month, day)
 
@@ -470,7 +550,10 @@ def _snap_nearest_weekday(target: date, weekday: int) -> date:
     delta = (weekday - target.weekday()) % 7
     if delta > 3:
         delta -= 7
-    return target + timedelta(days=delta)
+    try:
+        return target + timedelta(days=delta)
+    except OverflowError:
+        return date.min if delta < 0 else date.max
 
 
 def _ago_span(count: int, unit: str, today: date, weekday: int | None) -> tuple[date, date] | None:
@@ -478,12 +561,18 @@ def _ago_span(count: int, unit: str, today: date, weekday: int | None) -> tuple[
     if unit.startswith("day") or unit in {"天", "日"}:
         if not 1 <= count <= 60:
             return None
-        target = today - timedelta(days=count)
+        try:
+            target = today - timedelta(days=count)
+        except OverflowError:
+            return None
         radius = 1
     elif unit.startswith("week") or unit in {"周", "星期", "礼拜"}:
         if not 1 <= count <= 26:
             return None
-        target = today - timedelta(days=7 * count)
+        try:
+            target = today - timedelta(days=7 * count)
+        except OverflowError:
+            return None
         radius = 2
     else:
         if not 1 <= count <= 12:
@@ -516,7 +605,34 @@ def _relative_ago(text: str, today: date) -> Iterator[_Named]:
             yield _Named(match.span(), span[0], span[1], False)
 
 
-def _words(text: str, today: date, *, scope: bool) -> Iterator[_Named]:
+def _recent_months(text: str, today: date) -> Iterator[_Named]:
+    """Read multi-month trailing calendar spans ('最近6个月', 'past 3 months') for query_time only."""
+    for match in _RECENT_MONTHS_ZH.finditer(text):
+        raw = match.group("count")
+        count = 6 if match.group("few") else (int(raw) if raw.isdigit() else _ZH_AGO_NUMS.get(raw, 0))
+        if 1 <= count <= 24:
+            yield _Named(match.span(), _subtract_months(today, count), today, False)
+    for match in _RECENT_MONTHS_EN.finditer(text):
+        raw = match.group("count")
+        count = 4 if match.group("few") else (int(raw) if raw.isdigit() else _EN_AGO_NUMS.get(raw.lower(), 0))
+        if 1 <= count <= 24:
+            yield _Named(match.span(), _subtract_months(today, count), today, False)
+
+
+def _month_mentions(text: str, today: date) -> Iterator[_Named]:
+    """Yield named months and same-year Chinese month ranges (e.g. '去年9月到12月')."""
+    for pattern in (_MONTH, _EN_MONTH_ALONE):
+        for match in pattern.finditer(text):
+            first, last = _month_span(match, today)
+            end_pos = match.end()
+            if pattern is _MONTH and first is not None and match.groupdict().get("year"):
+                end_pos, range_last = _month_range_end(first.year, first.month, text, end_pos)
+                if range_last is not None:
+                    last = range_last
+            yield _Named((match.start(), end_pos), first, last, False)
+
+
+def _words(text: str, today: date, *, scope: bool, include_broad: bool = False) -> Iterator[_Named]:
     """The days and spans of days the text names in words: today, yesterday and the days before ("前天"), a month
     ("9月", "in September"), relative offsets ("5 days ago", "两周前"), and ``_PERIODS``; with ``scope``, parts."""
     for word, back, part in _RELATIVE:
@@ -531,21 +647,27 @@ def _words(text: str, today: date, *, scope: bool) -> Iterator[_Named]:
         if scope or word not in _EN_PARTS_OF_DAY:
             day = today - timedelta(days=1 if word in {"yesterday", "last night"} else 0)
             yield _Named(match.span(), day, day, True)
-    for pattern in (_MONTH, _EN_MONTH_ALONE):
-        for match in pattern.finditer(text):
-            yield _Named(match.span(), *_month_span(match, today), False)
+    yield from _month_mentions(text, today)
     for name, pattern in _PERIODS:
+        if (scope or not include_broad) and name in {"this_year", "last_year", "past_year", "half_year"}:
+            continue
         for match in pattern.finditer(text):
             yield _Named(match.span(), *_period(name, today), False)
     if not scope:
+        if include_broad:
+            for match in _YEAR_ALONE.finditer(text):
+                yield _Named(match.span(), *_year_span(match, today), False)
+            yield from _recent_months(text, today)
         yield from _relative_ago(text, today)
 
 
-def _mentions(text: str, today: date, *, scope: bool = False) -> list[_Named]:
+def _mentions(text: str, today: date, *, scope: bool = False, include_broad: bool = False) -> list[_Named]:
     """Every time the text names, in its order: what ``_dates`` reads, then what ``_words`` reads of the rest, with
     ``scope`` what only the scope reads as well.  More than ``_MAX_DAY_MENTIONS`` is a log (``_NoScope``)."""
     found: list[_Named] = []
-    for named in itertools.chain(_dates(text, today, scope=scope), _words(text, today, scope=scope)):
+    for named in itertools.chain(
+        _dates(text, today, scope=scope), _words(text, today, scope=scope, include_broad=include_broad)
+    ):
         if any(named.span[0] < other.span[1] and other.span[0] < named.span[1] for other in found):
             continue
         found.append(named)
@@ -652,6 +774,235 @@ def asks_what_was_said(rest: str) -> bool:
     return _DAY_QUESTION_EN.fullmatch(" ".join(text.split())) is not None
 
 
+_BROAD_RECAP_ZH_NOUNS = frozenset(
+    {
+        "进展",
+        "进度",
+        "里程碑",
+        "大事",
+        "事件",
+        "变化",
+        "经历",
+        "记录",
+        "总结",
+        "回顾",
+        "汇总",
+        "复盘",
+        "梳理",
+        "盘点",
+        "历程",
+        "时间线",
+        "历史",
+        "成果",
+        "收获",
+        "决策",
+        "做了",
+        "聊了",
+        "说了",
+        "干了",
+        "发生",
+        "完成",
+    }
+)
+_BROAD_RECAP_ZH_TOKENS = _BROAD_RECAP_ZH_NOUNS | frozenset(
+    {
+        "帮我",
+        "帮忙",
+        "告诉我",
+        "给我",
+        "跟我",
+        "和我",
+        "说说",
+        "讲讲",
+        "列一下",
+        "列出",
+        "问一下",
+        "查查",
+        "查一下",
+        "看看",
+        "看一下",
+        "能不能",
+        "可不可以",
+        "可以",
+        "请问",
+        "请",
+        "麻烦",
+        "想知道",
+        "你们",
+        "你",
+        "我们",
+        "咱们",
+        "大家",
+        "我",
+        "和你",
+        "跟你",
+        "在",
+        "的",
+        "对话",
+        "聊天",
+        "会话",
+        "工作",
+        "都",
+        "主要",
+        "一共",
+        "具体",
+        "大概",
+        "总共",
+        "分别",
+        "又",
+        "还",
+        "一起",
+        "到底",
+        "究竟",
+        "关于",
+        "重大",
+        "重要",
+        "整体",
+        "全部",
+        "所有",
+        "核心",
+        "关键",
+        "大",
+        "做",
+        "和",
+        "与",
+        "及",
+        "这些",
+        "哪些",
+        "什么",
+        "啥",
+        "一下",
+        "下",
+        "项目",
+        "情况",
+        "内容",
+        "计划",
+        "了",
+        "过",
+        "呢",
+        "吗",
+    }
+)
+_BROAD_RECAP_EN_NOUNS = frozenset(
+    {
+        "summary",
+        "summarise",
+        "summarize",
+        "recap",
+        "overview",
+        "highlight",
+        "highlights",
+        "milestone",
+        "milestones",
+        "timeline",
+        "history",
+        "progress",
+        "update",
+        "updates",
+        "happened",
+        "event",
+        "events",
+        "decision",
+        "decisions",
+        "change",
+        "changes",
+        "activity",
+        "activities",
+        "work",
+        "worked",
+        "project",
+        "projects",
+        "done",
+        "discuss",
+        "discussed",
+    }
+)
+_BROAD_RECAP_EN_WORDS = _BROAD_RECAP_EN_NOUNS | frozenset(
+    {
+        "please",
+        "can",
+        "could",
+        "tell",
+        "show",
+        "give",
+        "me",
+        "what",
+        "did",
+        "have",
+        "has",
+        "were",
+        "was",
+        "we",
+        "you",
+        "i",
+        "they",
+        "our",
+        "my",
+        "your",
+        "all",
+        "main",
+        "key",
+        "major",
+        "overall",
+        "general",
+        "of",
+        "from",
+        "for",
+        "about",
+        "over",
+        "in",
+        "on",
+        "the",
+        "a",
+        "an",
+        "doing",
+        "so",
+        "far",
+        "been",
+        "talk",
+        "talked",
+    }
+)
+
+
+def _covers_tokens(text: str, tokens: frozenset[str]) -> bool:
+    """Linear-time O(n * |tokens|) exact-cover segmentation with zero regex backtracking."""
+    length = len(text)
+    if length == 0:
+        return True
+    reachable = [False] * (length + 1)
+    reachable[0] = True
+    for pos in range(length):
+        if not reachable[pos]:
+            continue
+        for token in tokens:
+            end = pos + len(token)
+            if end <= length and not reachable[end] and text.startswith(token, pos):
+                reachable[end] = True
+    return reachable[length]
+
+
+def asks_broad_recap(rest: str) -> bool:
+    """Whether the non-temporal remainder of a broad query asks for a general macro recap with no specific topic."""
+    cleaned = rest.strip()
+    if not cleaned:
+        return True
+    if asks_what_was_said(cleaned):
+        return True
+    if len(cleaned) > _QUESTION_CHARS:
+        return False
+    text = _TRAILING.sub("", unicodedata.normalize("NFKC", cleaned).casefold())
+    compact = "".join(text.split())
+    if _covers_tokens(compact, _BROAD_RECAP_ZH_TOKENS) and any(noun in compact for noun in _BROAD_RECAP_ZH_NOUNS):
+        return True
+    words = text.split()
+    return bool(
+        words
+        and all(word in _BROAD_RECAP_EN_WORDS for word in words)
+        and any(word in _BROAD_RECAP_EN_NOUNS for word in words)
+    )
+
+
 def asks_what_held_before(query: str) -> bool:
     """Whether ``query`` asks for what held before rather than what holds now (``_HELD_BEFORE_EN``,
     ``_HELD_BEFORE_ZH``), read in a message no longer than ``_MESSAGE_CHARS``: a value replaced since may be its
@@ -682,12 +1033,19 @@ def says_something(text: str) -> bool:
 def _today(now: str, zone: tzinfo | None) -> date:
     """The day it is at ``now``, the recall's clock (UTC ISO), in ``zone``; with none, on this machine."""
     moment = datetime.fromisoformat(now.replace("Z", "+00:00"))
-    return (moment.astimezone(zone) if zone is not None else moment.astimezone()).date()
+    try:
+        return (moment.astimezone(zone) if zone is not None else moment.astimezone()).date()
+    except (OverflowError, OSError, ValueError):
+        return moment.date()
 
 
-def query_time(query: str, *, now: str, zone: tzinfo | None) -> QueryTime | None:
+def query_time(query: str, *, now: str, zone: tzinfo | None, include_broad: bool = False) -> QueryTime | None:
     """The time ``query`` names: runs of whole days in ``zone``, read as ``query_scope`` reads its days, that end
     today at the latest; a range or span ends today when its end cannot be read.
+
+    Multi-month/yearly horizons ('今年', '过去半年', '2026年', 'past year') are parsed only when
+    ``include_broad=True`` (macro overview / broad horizon detection) so narrow-date branches in
+    ``auto``/``current`` recall keep their exact semantics without extra dated scans.
 
     None when it names no time, names more than ``MAX_SCOPE_DAYS`` or only days still to come, or is longer than
     ``_MESSAGE_CHARS``.
@@ -697,8 +1055,10 @@ def query_time(query: str, *, now: str, zone: tzinfo | None) -> QueryTime | None
         return None
     today = _today(now, zone)
     try:
-        named = [_bounded(text, item, today) for item in _joined(text, _mentions(text, today))]
-    except _NoScope:
+        named = [
+            _bounded(text, item, today) for item in _joined(text, _mentions(text, today, include_broad=include_broad))
+        ]
+    except (_NoScope, OverflowError, ValueError):
         return None
     if len(named) > MAX_SCOPE_DAYS:
         return None
@@ -735,7 +1095,7 @@ def query_scope(query: str, *, now: str, zone: tzinfo | None, entries: Mapping[s
             return None
         days, day_spans = named
         entry_ids, entry_spans = _named_entries(text, entries)
-    except _NoScope:
+    except (_NoScope, OverflowError, ValueError):
         return None
     # What joins the named days and entries goes with them, between entries as between days: "9月28日和9月29日聊了什么"
     # asks what was said on both, and "昨天pc1和pc2聊了什么" what those two entries said.

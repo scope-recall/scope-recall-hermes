@@ -406,7 +406,14 @@ def _fence_consolidation(tx, value, fence: ConsolidationWorkFence, *, now: str) 
         conn = tx._check(write=True)
         for field in dropped:
             record_error_detail(
-                conn, fence.work_id, fence.lease_token, now=now, stage="summary", code="DERIVATION_INVALID", field=field
+                conn,
+                fence.work_id,
+                fence.lease_token,
+                now=now,
+                stage="summary",
+                code="DERIVATION_INVALID",
+                field=field,
+                retain=False,
             )
         return dropped
     return []
@@ -418,7 +425,14 @@ def _record_rejections(tx, fence: ConsolidationWorkFence, rejected: list[Rejecte
     first_by_stage = {}
     for item in rejected:
         record_error_detail(
-            conn, fence.work_id, fence.lease_token, now=now, stage=item.stage, code=item.code, field=item.field
+            conn,
+            fence.work_id,
+            fence.lease_token,
+            now=now,
+            stage=item.stage,
+            code=item.code,
+            field=item.field,
+            retain=False,
         )
         first_by_stage.setdefault(item.stage, item.field)
     fields = list(first_by_stage.values())

@@ -443,6 +443,18 @@ def _settle_work(conn, current, now):
             )
 
 
+def _wake_candidates_for_human_origin(conn, current, now: str) -> None:
+    """Re-open quiet unanswerable candidates when a referenced source is restored to ``human_direct``."""
+    if current["origin"] != "human_direct":
+        return
+    from .candidate_tables import wake_waiting_candidates_for_source
+
+    for source in current["sources"]:
+        wake_waiting_candidates_for_source(
+            conn, source["ref"], now=now, reason="source_origin_corrected", source_revision=source["revision"]
+        )
+
+
 def apply(api, proposed):
     """Recheck and apply all previewed consequences in the sole SQLite write transaction."""
     context = maintenance_context(api.core.storage, api.authority)
@@ -473,6 +485,7 @@ def apply(api, proposed):
         _settle_work(conn, current, now)
         _settle_related(conn, current["related"], now)
         _write_sources(conn, current)
+        _wake_candidates_for_human_origin(conn, current, now)
         conn.execute("UPDATE instance_meta SET memory_epoch=memory_epoch+1 WHERE singleton=1")
         api._audit(tx, identity, ACTION, current)
         return dict(preview_id=identity, actor="local_user_management", memory_epoch=tx.memory_epoch())

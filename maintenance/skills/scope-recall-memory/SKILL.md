@@ -27,7 +27,12 @@ and deletion.
 2. `recall` with `mode: "current"` and a query in their words, for what `profile`
    does not list. An item whose `claim_state` is `proposed` is not confirmed yet;
    say so rather than presenting it as known.
-3. Answer in sentences, grouped by topic. `no_match` means nothing is remembered
+3. For broad multi-month or yearly retrospectives ("回顾这一年", "过去半年做了什么",
+   "what happened over the last year"), call `recall` with `mode: "overview"` (and
+   optional `since`/`until` ISO-8601 bounds, `max_items: 15`, `budget_tokens: 4096`)
+   to retrieve a time-stratified timeline of summaries, episodes, and high-importance
+   claims across months without timing out on keyword search.
+4. Answer in sentences, grouped by topic. `no_match` means nothing is remembered
    in Scope Recall (`fallback_to_transcript_search_for_verbatim_history` in
    `unmet_needs` marks when verbatim transcript search is the next fallback for
    past conversation wording; for "what do you remember about me?", report that

@@ -34,10 +34,10 @@ class RerankedCandidate(CandidateRef):
 
 
 def rerank_fallback(candidate: CandidateRef) -> bool:
-    """Reserve the leading relevance tier for scored matches and explicit references."""
+    """Reserve the leading relevance tier for scored matches, explicit refs, and promoted overview milestones."""
     return (
         isinstance(candidate, RerankedCandidate)
-        and candidate.source != "exact_ref"
+        and candidate.source not in {"exact_ref", "overview"}
         and (candidate.rerank_score is None or candidate.rerank_score < 0.25)
     )
 
@@ -85,6 +85,38 @@ def estimate_tokens(text: str) -> int:
 def _cached_estimate_tokens(text: str) -> int:
     """Cache text values, so revisions or different renderings never share a verdict."""
     return _estimate_tokens(text)
+
+
+#: Markers published as their bare prefix, so diagnostics stay useful without
+#: refs consuming the packet budget.  Everything else passes through intact.
+_BARE_MARKER_PREFIXES = frozenset(
+    {
+        "budget_item_cap",
+        "budget_token_cap",
+        "budget_packet_cap",
+        "budget_oversized",
+        "expandable",
+        "stale_candidate",
+        "revision_changed",
+        "resume_state_unverified",
+    }
+)
+_MAX_GAPS = 16
+
+
+def public_marker(value: object) -> str:
+    if type(value) is not str:
+        return "diagnostic_invalid"
+    prefix = value.split(":", 1)[0]
+    return prefix if prefix in _BARE_MARKER_PREFIXES else value[:160]
+
+
+def public_gaps(values) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(public_marker(value) for value in values if value))[:_MAX_GAPS]
+
+
+def public_needs(values) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(public_marker(value) for value in values if value))[:8]
 
 
 def _estimate_tokens(text: str) -> int:

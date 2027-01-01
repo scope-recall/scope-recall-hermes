@@ -29,15 +29,17 @@ def _record_part(
     if record is None:
         return None
     cursor = transcript.Cursor(config["state_dir"], session_id.strip(), record)
-    start = cursor.load()
+    is_codex = config["host"] == "codex"
+    start, directory, openers = cursor.snapshot(require_openers_tracked=is_codex)
     try:
         lines = transcript.read(
             record,
             start,
             limit=RECORD_READ_BYTES,
             rows=transcript.PARSERS[config["host"]],
-            directory=cursor.directory(),
+            directory=directory,
             session_id=session_id.strip() if config["host"] == "minimax-code" else None,
+            openers=openers if is_codex else None,
         )
     except (OSError, ValueError):
         return None

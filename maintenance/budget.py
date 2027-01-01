@@ -33,6 +33,11 @@ def main(argv: list[str] | None = None) -> int:
         "--apply", action="store_true", help="accept possible provider charges and release listed usage"
     )
     parser.add_argument("--subscription", action="store_true", help="use the CLI subscription's current UTC day")
+    parser.add_argument(
+        "--include-abandoned",
+        action="store_true",
+        help="also include crashed in-flight reserved_before_network / reserved_before_spawn rows before --before",
+    )
     args = parser.parse_args(argv)
     ledger = None
     try:
@@ -48,10 +53,14 @@ def main(argv: list[str] | None = None) -> int:
             if route is None or route.kind != "codex_cli":
                 raise ValueError("subscription_not_configured")
             account = SubscriptionBudgetLedger(auxiliary.ledger_path, route.subscription_budget)
-            receipt = account.release_unknown_reservations(before_ns=before, apply=args.apply)
+            receipt = account.release_unknown_reservations(
+                before_ns=before, apply=args.apply, include_abandoned=args.include_abandoned
+            )
         else:
             ledger = AuxiliaryBudgetLedger(auxiliary.ledger_path, auxiliary.budget)
-            receipt = release_unknown_reservations(ledger, before_ns=before, apply=args.apply)
+            receipt = release_unknown_reservations(
+                ledger, before_ns=before, apply=args.apply, include_abandoned=args.include_abandoned
+            )
     except (ValueError, OSError, sqlite3.Error):
         # Neither a provider body nor a configuration value belongs in an error receipt.
         receipt = dict(status="error", code="BUDGET_RECONCILIATION_INVALID")

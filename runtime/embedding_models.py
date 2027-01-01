@@ -3,8 +3,11 @@ adapter that sends them through the metered transport (``models``)."""
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
+import sqlite3
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
@@ -436,7 +439,11 @@ class GeminiEmbeddingAdapter:
         if len(chunks) == 1:
             return tuple(self._embed_many(chunks[0], remaining_seconds=seconds_left(deadline)))
 
+        abort = threading.Event()
+
         def request(chunk: list[str]) -> tuple[tuple[float, ...], ...]:
+            if abort.is_set():
+                raise AuxiliaryModelError("cancelled", request_not_sent=True)
             # Each task reads the clock when it starts, not when it was queued, so
             # a later request is bounded by what is actually left.
             return self._embed_many(chunk, remaining_seconds=seconds_left(deadline))
@@ -446,8 +453,14 @@ class GeminiEmbeddingAdapter:
             max_workers=min(EMBED_REQUEST_CONCURRENCY, len(chunks)), thread_name_prefix="scope-recall-embed"
         ) as pool:
             answers = [pool.submit(copy_context().run, request, chunk) for chunk in chunks]
-            for answer in answers:  # in the order they were asked
-                vectors.extend(answer.result())
+            try:
+                for answer in answers:  # in the order they were asked
+                    vectors.extend(answer.result())
+            except BaseException:
+                abort.set()
+                for pending in answers:
+                    pending.cancel()
+                raise
         return tuple(vectors)
 
     def embed_text(self, text: str, *, remaining_seconds: float) -> Sequence[float]:
@@ -499,7 +512,18 @@ class GeminiEmbeddingAdapter:
         """One embedding request, metered; refused when its time is up or the provider is holding calls."""
         if seconds_left(deadline) <= 0:
             raise AuxiliaryModelError("timeout")
-        if self._ledger.provider_hold_until(self._model) is not None:
+        hold = self._ledger.provider_hold_until
+        try:
+            takes_deadline = "deadline" in inspect.signature(hold).parameters
+        except (TypeError, ValueError):
+            takes_deadline = False
+        try:
+            held = hold(self._model, deadline=deadline) if takes_deadline else hold(self._model)
+        except (TimeoutError, sqlite3.Error, OSError, ValueError) as exc:
+            if seconds_left(deadline) <= 0:
+                raise AuxiliaryModelError("timeout", request_not_sent=True) from exc
+            raise AuxiliaryModelError("budget_unavailable", request_not_sent=True) from exc
+        if held is not None:
             # The provider refused the calls just before this one; asking again
             # now only adds a refusal (runtime/model_budget.py).
             raise AuxiliaryModelError("provider_hold")

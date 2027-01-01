@@ -243,11 +243,17 @@ def next_vector_wake(config, now: datetime) -> tuple[datetime, str] | None:
                     wakes = []
                     if details["collection_pending"]:
                         wakes.append(
-                            (max(now, datetime.fromtimestamp(details["collect_after"], UTC)), "vector_collect")
+                            (
+                                max(now, retry_at, datetime.fromtimestamp(details["collect_after"], UTC)),
+                                "vector_collect",
+                            )
                         )
                     if details["cached_rows"]:
                         wakes.append(
-                            (max(now, datetime.fromtimestamp(details["verify_after"], UTC)), "vector_integrity")
+                            (
+                                max(now, retry_at, datetime.fromtimestamp(details["verify_after"], UTC)),
+                                "vector_integrity",
+                            )
                         )
                     days = getattr(vector, "tool_output_retention_days", 0)
                     if days and (details["cached_rows"] or latest > 0):

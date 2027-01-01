@@ -110,6 +110,8 @@ def note_embedding_failure(exc: BaseException) -> None:
 NATIVE_VECTOR_FAULTS: tuple[tuple[str, str], ...] = (
     ("vector store open deadline exhausted", "helper_open_deadline"),
     ("vector store request deadline exhausted", "helper_request_deadline"),
+    ("vector search deadline exhausted", "search_deadline"),
+    ("query embedding stage deadline exhausted", "embedding_deadline"),
     ("vector store is not open", "table_not_open"),
     ("shared read-only vector store cannot be opened read-write", "shared_readonly_write_refused"),
     ("shared read-only vector store does not allow writes", "shared_readonly_write_refused"),

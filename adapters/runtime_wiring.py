@@ -23,6 +23,7 @@ from typing import Any, Mapping
 from scope_recall.contracts import InstanceBinding
 from scope_recall.core import CoreConfig, MemoryCore
 from scope_recall.core.recall_budget import canonical_render_json
+from scope_recall.core.recall_log_storage import DEFAULT_LOG_POLICY, LogPolicy
 from scope_recall.core.retained_artifacts import is_link_reparse
 from scope_recall.core.storage import SQLiteStorage
 from scope_recall.runtime import worker_launch
@@ -48,7 +49,8 @@ MAX_AUDIENCE_LANES = 8
 RECALL_TOOL_GUIDANCE = (
     "Use before answering any question that involves the past: earlier user decisions, preferences, "
     'standing conventions, past conclusions, how something was done (mode="method"), whether a fact '
-    'still holds (mode="current" or "history"), or where a statement came from. Returns source-backed '
+    'still holds (mode="current" or "history"), broad multi-month or yearly timelines/retrospectives '
+    '(mode="overview", optionally bounded with since/until), or where a statement came from. Returns source-backed '
     "claims and evidence with verified origin and current or historical validity; leave raw session or "
     'transcript search for verbatim wording or when recall returns status "no_match". '
     "Expand clipped or expandable refs with inspect(ref=...)."
@@ -193,6 +195,23 @@ def trusted_runtime_config(config_path, expected_binding):
     return path, config, ()
 
 
+def configured_log_policy(runtime_config: RuntimeInstanceConfig | None) -> LogPolicy:
+    """Return the runtime's configured recall-log policy, or the default when absent."""
+    if runtime_config is None:
+        return DEFAULT_LOG_POLICY
+    return LogPolicy(
+        runtime_config.recall_log_days,
+        runtime_config.recall_log_bytes,
+        runtime_config.recall_log_queue,
+    )
+
+
+def recall_log_policy_for(config_path: object, expected_binding: InstanceBinding) -> LogPolicy:
+    """Resolve the verified runtime config's recall-log policy for ``expected_binding``."""
+    _, runtime_config, _ = trusted_runtime_config(config_path, expected_binding)
+    return configured_log_policy(runtime_config)
+
+
 def _basic_core(expected_binding: InstanceBinding, core: MemoryCore | None, clock: Any | None) -> MemoryCore:
     if core is not None:
         return core
@@ -217,6 +236,7 @@ class TrustedHostRuntime:
     core: MemoryCore
     capability_gaps: tuple[str, ...] = ()
     _runtime: RuntimeInstance | None = None
+    _owns_core: bool = False
     _config_path: Path | None = None
     _hook_processing_seconds: float = 6.0
     _host_adapter: str | None = None
@@ -286,6 +306,11 @@ class TrustedHostRuntime:
         runtime, self._runtime = self._runtime, None
         if runtime is not None:
             runtime.close()
+        elif self._owns_core:
+            self._owns_core = False
+            diagnostics = getattr(self.core, "recall_diagnostics", None)
+            if diagnostics is not None:
+                diagnostics.close()
 
 
 def host_credential_environment(host: TrustedHostRuntime | None) -> dict[str, str] | None:
@@ -351,7 +376,11 @@ def attach_trusted_host_runtime(
     """
 
     def basic(*gaps: str) -> TrustedHostRuntime:
-        return runtime_class(core=_basic_core(expected_binding, core, clock), capability_gaps=gaps)
+        return runtime_class(
+            core=_basic_core(expected_binding, core, clock),
+            capability_gaps=gaps,
+            _owns_core=core is None,
+        )
 
     path, runtime_config, gaps = trusted_runtime_config(config_path, expected_binding)
     if path is None or runtime_config is None:
@@ -579,6 +608,8 @@ __all__ = [
     "TrustedHostRuntime",
     "attach_trusted_host_runtime",
     "bindings_match",
+    "configured_log_policy",
+    "recall_log_policy_for",
     "resume_tick",
     "write_ephemeral_worker_config",
 ]

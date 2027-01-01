@@ -34,6 +34,7 @@ import logging
 import logging.handlers
 import os
 import re
+import sqlite3
 import threading
 import time
 import weakref
@@ -50,12 +51,15 @@ from ...contracts import ContractError, utc_timestamp
 from ...core.backup_primitives import atomic_write
 from ...core.private import calibrated_event_time, parse_recording_command
 from ...core.retrieval import NativeContextBoundary
+from ...core.truth_connection import TruthDatabaseConnectionError
+from ...core.writer_lease import TruthWriterBusyError
 from ...host_registry import HOSTS, REMOTE_HOSTS, REMOTE_SPOOL_HOSTS
 from ...runtime.remote_clock import private_metadata
 from ...runtime.worker_entry import host_process_credential_environment
 from ...runtime.worker_launch import RUNTIME_CONFIG_FILENAME
 from ..host_identity import owner_subjects
 from ..host_profiles import HERMES_MAX_FACT_BYTES
+from ..installation import HermesIdentityError
 from . import transcript
 from .boundary import IN_CONTEXT_FIELD, NATIVE_OCCURRED_AT_FIELD, in_context_since, without_lone_surrogates
 from .config import REMOTE_SERVER_CONFIG_FILENAME as CONFIG_NAME
@@ -320,7 +324,7 @@ def client_times_and_lead(
     sent = body.get("payload")
     payload: dict[str, Any] = sent if isinstance(sent, dict) else {}
     if host == "dsh":
-        record = RecordLines.from_dsh(payload) if "record" in payload else None
+        record = replace(RecordLines.from_dsh(payload), allow_inbox_fallback=True) if "record" in payload else None
     else:
         record = record_from_wire(body.get("record"))
     clock = body.get("clock")
@@ -343,6 +347,14 @@ def client_times_and_lead(
     return (_stamp(observed - lead) if observed is not None else None), record, lead
 
 
+def _native_timestamp(value: object) -> str:
+    """Validate a client-supplied native timestamp and turn malformed input into a 400 error."""
+    try:
+        return utc_timestamp(value)
+    except ContractError as exc:
+        raise RemoteServerError(str(exc)) from None
+
+
 def _record_times(record: RecordLines, body: dict[str, Any], lead: timedelta, *, native: bool) -> RecordLines:
     """Translate record instants while retaining the original native time for comparisons."""
     shift = isinstance(body.get("clock"), dict) or lead != timedelta(0)
@@ -362,7 +374,7 @@ def _record_times(record: RecordLines, body: dict[str, Any], lead: timedelta, *,
                     occurred_at=_record_instant(said.occurred_at, clocks.get(said.occurred_at), lead)
                     if shift
                     else said.occurred_at,
-                    native_occurred_at=utc_timestamp(said.occurred_at) if native else None,
+                    native_occurred_at=_native_timestamp(said.occurred_at) if native else None,
                 )
                 if said is not None
                 else None,
@@ -434,7 +446,7 @@ def record_from_wire(value: object) -> RecordLines | None:
             raise RemoteServerError("record lines need increasing offsets past start")
         position = item[0]
         checked.append((position, transcript.said_from_wire(item[1]) if item[1] is not None else None))
-    return RecordLines(start=start, lines=checked)
+    return RecordLines(start=start, lines=checked, allow_inbox_fallback=True)
 
 
 class _Asked:
@@ -510,7 +522,11 @@ def private_check(config: RemoteServerConfig, body: dict[str, Any]) -> dict[str,
         for index, value in enumerate(times)
     ]
     options = {"rule_marker": body["rule_marker"]} if type(body.get("rule_marker")) is int else {}
-    result = MemoryCore(CoreConfig(client.to_binding())).private_check(context, corrected, **options)
+    core = MemoryCore(CoreConfig(client.to_binding()))
+    try:
+        result = core.private_check(context, corrected, **options)
+    finally:
+        core.recall_diagnostics.close()
     return {**result, "clock": clock}
 
 
@@ -735,12 +751,13 @@ def _checked_body(config, body):
     clocks = metadata["clocks"] or [None]
     decisions, full_decisions, state = {}, {}, {}
     for start in range(0, len(moments), 64):
-        answer = private_check(
-            config, {**metadata, "times": moments[start : start + 64], "clocks": clocks[start : start + 64]}
-        )
-        decisions.update(zip(moments[start : start + 64], answer["decisions"], strict=True))
+        batch = moments[start : start + 64]
+        answer = private_check(config, {**metadata, "times": batch, "clocks": clocks[start : start + 64]})
+        for moment, verdict in zip(batch, answer["decisions"], strict=True):
+            decisions[moment] = decisions.get(moment, False) or bool(verdict)
         full = answer.get("full_decisions", [answer["capture_blocked"]] * len(answer["decisions"]))
-        full_decisions.update(zip(moments[start : start + 64], full, strict=True))
+        for moment, verdict in zip(batch, full, strict=True):
+            full_decisions[moment] = full_decisions.get(moment, False) or bool(verdict)
         if not state:
             state = dict(answer)
         else:
@@ -849,6 +866,47 @@ def _build_remote_mcp_server(client: SharedClientConfig) -> Any:
     return mcp_server
 
 
+_CLIENT_CONTRACT_CODES = frozenset(
+    {"INPUT_INVALID", "ACCESS_DENIED", "IDENTITY_UNBOUND", "UNSUPPORTED_HOST", "VERSION_CONFLICT"}
+)
+_STORE_UNAVAILABLE_ERRORS = (
+    sqlite3.Error,
+    TruthDatabaseConnectionError,
+    TruthWriterBusyError,
+    HermesIdentityError,
+    TimeoutError,
+    OSError,
+)
+
+
+def _remote_error_response(
+    exc: Exception, *, endpoint: str, event: str | None = None, private_check_mode: bool = False
+) -> tuple[dict[str, Any], int]:
+    """Map an exception at ``/hook`` or ``/private/check`` to a safe JSON body and HTTP status code."""
+    if not private_check_mode and isinstance(exc, RemoteRequestTooLarge):
+        return {"error": "decoded_request_too_large"}, 413
+    if isinstance(exc, (UnicodeError, json.JSONDecodeError, RecursionError, RemoteServerError)):
+        if not private_check_mode:
+            _log.warning("hook refused: %s", str(exc)[:200])
+        return {"error": "invalid_request", "detail": str(exc)[:200]}, 400
+    if not private_check_mode and isinstance(exc, CodexConfigError):
+        _log.error("hook: the entry is unavailable: %s", str(exc)[:200])
+        return {"error": "entry_unavailable"}, 503
+    if isinstance(exc, ContractError):
+        if private_check_mode and exc.code in _CLIENT_CONTRACT_CODES:
+            return {"error": "invalid_request", "detail": str(exc)[:200]}, 400
+        _log.warning("%s store unavailable%s: %s", endpoint, f" ({event})" if event else "", exc.code)
+        return {"error": "store_unavailable"}, 503
+    if isinstance(exc, (*_STORE_UNAVAILABLE_ERRORS, CodexConfigError)):
+        _log.warning("%s store unavailable%s: %s", endpoint, f" ({event})" if event else "", type(exc).__name__)
+        return {"error": "store_unavailable"}, 503
+    if private_check_mode and isinstance(exc, ValueError):
+        # A non-contract input refusal (invalid timestamp or project path) must fail closed as 400.
+        return {"error": "invalid_request", "detail": str(exc)[:200]}, 400
+    _log.exception("%s internal error%s", endpoint, f" ({event})" if event else "")
+    return {"error": "internal_error"}, 500
+
+
 def build_app(
     config: RemoteServerConfig,
     *,
@@ -905,12 +963,14 @@ def build_app(
         raw = await request.body()
         if len(raw) > MAX_REQUEST_BYTES:
             return JSONResponse({"error": "request_too_large"}, status_code=413)
+        event: str | None = None
         try:
             body = _hook_body(config, request.headers.get("content-encoding"), raw)
             if not isinstance(body, dict):
                 raise RemoteServerError("body must be an object")
             payload = body.get("payload")
-            event = str(payload.get("hook_event_name"))[:40] if isinstance(payload, dict) else None
+            raw_event = payload.get("hook_event_name") if isinstance(payload, dict) else None
+            event = str(raw_event)[:40] if raw_event is not None else None
             answer = await run_in_threadpool(
                 handle_request if hook_handler is None else hook_handler,
                 config,
@@ -918,16 +978,9 @@ def build_app(
                 started=started,
                 recaller=kept,
             )
-        except RemoteRequestTooLarge:
-            return JSONResponse({"error": "decoded_request_too_large"}, status_code=413)
-        except (UnicodeError, json.JSONDecodeError, RecursionError, RemoteServerError) as exc:
-            # The request itself, which the client drops on a 400.  An error from the store (a ContractError is a
-            # ValueError too) is this machine's and answers 500, so the client keeps the hook to send again.
-            _log.warning("hook refused: %s", str(exc)[:200])
-            return JSONResponse({"error": "invalid_request", "detail": str(exc)[:200]}, status_code=400)
-        except CodexConfigError as exc:
-            _log.error("hook: the entry is unavailable: %s", str(exc)[:200])
-            return JSONResponse({"error": "entry_unavailable"}, status_code=503)
+        except Exception as exc:  # noqa: BLE001 - map every error cleanly at the HTTP boundary
+            payload_out, status_code = _remote_error_response(exc, endpoint="hook", event=event)
+            return JSONResponse(payload_out, status_code=status_code)
         # The error is the capture's code (DEADLINE_EXCEEDED, SECRET_DETECTED, ...), never any of its text.
         shares = ", ".join(
             f"{name} {answer[key]} ms"
@@ -970,18 +1023,18 @@ def build_app(
         return JSONResponse(answer)
 
     async def private_state(request: Request) -> JSONResponse:
+        size = request.headers.get("content-length")
+        if size is not None and (not size.isdigit() or int(size) > 65536):
+            return JSONResponse({"error": "request_too_large"}, status_code=413)
         raw = await request.body()
         if len(raw) > 65536:
             return JSONResponse({"error": "request_too_large"}, status_code=413)
         try:
             body = json.loads(raw.decode("utf-8"))
             answer = await run_in_threadpool(private_handler or private_check, config, body)
-        except (UnicodeError, json.JSONDecodeError, RecursionError, RemoteServerError) as exc:
-            return JSONResponse({"error": "invalid_request", "detail": str(exc)[:200]}, status_code=400)
-        except ValueError as exc:
-            # A contract refusal, including an invalid timestamp or project path:
-            # the client must not send the hook when it cannot verify the state.
-            return JSONResponse({"error": "invalid_request", "detail": str(exc)[:200]}, status_code=400)
+        except Exception as exc:  # noqa: BLE001 - map every error cleanly at the HTTP boundary
+            payload_out, status_code = _remote_error_response(exc, endpoint="private_check", private_check_mode=True)
+            return JSONResponse(payload_out, status_code=status_code)
         return JSONResponse(answer)
 
     async def health(request: Request) -> JSONResponse:

@@ -7,6 +7,7 @@ identity and Core port; it never constructs identity from tool arguments.
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 import uuid
 from collections.abc import Mapping
@@ -91,19 +92,36 @@ _TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["auto", "current", "history", "as_of", "method"],
+                    "enum": ["auto", "current", "history", "as_of", "method", "overview"],
                     "description": "current: what holds now. history: what was believed before, with what "
                     "replaced it. as_of: what held at one instant, which requires as_of. "
-                    "method: how something is done. auto: background context.",
+                    "method: how something is done. overview: time-stratified macro timeline across months "
+                    "(summaries, episodes, high-importance claims) for multi-month or yearly retrospectives. "
+                    "auto: background context.",
                 },
                 "as_of": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 240,
-                    "description": "Required by mode as_of, and ignored otherwise. One instant with its offset, "
-                    "as memory times are written: 2026-09-17T08:00:00-04:00 or "
+                    "description": "Required by mode as_of; when supplied in any other mode, acts as a strict "
+                    "upper knowledge/occurrence time fence (must satisfy since <= as_of). One instant with its "
+                    "offset, as memory times are written: 2026-09-17T08:00:00-04:00 or "
                     "2026-09-17T12:00:00Z. A date alone, a space instead of the T, or a time "
                     "without an offset is refused.",
+                },
+                "since": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 240,
+                    "description": "Optional start instant with timezone offset or 'Z' (e.g. '2026-06-01T00:00:00Z') "
+                    "bounding the start of the time window (especially useful with mode='overview' or 'history').",
+                },
+                "until": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 240,
+                    "description": "Optional end instant with timezone offset or 'Z' (e.g. '2026-12-31T23:59:59Z') "
+                    "bounding the end of the time window.",
                 },
                 "max_items": {
                     "type": "integer",
@@ -609,7 +627,23 @@ class HermesToolSurface:
             packet = self._gate_resident_packet(core, context, packet, entry_fence)
             note_explicit_recall_fallback(packet, budget_tokens=body.get("budget_tokens"))
             return self._reply(body["request_id"], packet)
-        remaining = max(0.5, EXPLICIT_RECALL_SECONDS - max(0.0, core.clock.monotonic() - started))
+        remaining_raw = EXPLICIT_RECALL_SECONDS - max(0.0, core.clock.monotonic() - started)
+        if remaining_raw < 1.0:
+            packet = {
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": body["request_id"],
+                "status": "unavailable",
+                "memory_epoch": None,
+                "items": [],
+                "gaps": ["deadline_exceeded"],
+                "diagnostic_ref": None,
+                "answerability": "unknown",
+                "coverage": "unknown",
+                "unmet_needs": [],
+            }
+            note_explicit_recall_fallback(packet, budget_tokens=body.get("budget_tokens"))
+            return self._reply(body["request_id"], packet)
+        remaining = remaining_raw
         packet = core.recall_packet(
             context,
             body,
@@ -772,7 +806,9 @@ class HermesToolSurface:
             return self._error_reply(exc.code, exc.field, request_id, hint=exc.hint)
         except HermesIdentityError:
             return _error_output("ACCESS_DENIED", "identity", request_id=request_id, origin="origin_unknown")
-        except (OSError, RuntimeError):
+        except TimeoutError:
+            return _error_output("DEADLINE_EXCEEDED", "storage", request_id=request_id, origin="origin_unknown")
+        except (sqlite3.Error, OSError, RuntimeError):
             # Do not expose exception text, refs, paths, or storage details.
             return _error_output("STORAGE_UNAVAILABLE", "storage", request_id=request_id, origin="origin_unknown")
 

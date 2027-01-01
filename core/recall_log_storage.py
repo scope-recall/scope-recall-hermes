@@ -20,6 +20,10 @@ from .retained_artifacts import extended_path, is_link_reparse, is_macos_system_
 from .truth_connection import connect_readonly_sqlite
 
 LOG_POLICY_BOUNDS = {"retention_days": (1, 365), "max_bytes": (131072, 2**30), "queue_size": (1, 4096)}
+_WRITE_LOCK_TIMEOUT_S = 1.0
+_SQLITE_BUSY_TIMEOUT_S = 1.0
+_CHECKPOINT_RETRY_DELAY_S = 0.025
+_CHECKPOINT_RETRY_ATTEMPTS = 4
 
 
 @dataclass(frozen=True)
@@ -65,7 +69,7 @@ class RecallLogStore:
 
     def _open(self):
         self._check_path()
-        conn = sqlite3.connect(extended_path(self.path), timeout=0, isolation_level=None)
+        conn = sqlite3.connect(extended_path(self.path), timeout=_SQLITE_BUSY_TIMEOUT_S, isolation_level=None)
         try:
             if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 1:
                 conn.execute("PRAGMA auto_vacuum=FULL")
@@ -133,35 +137,62 @@ class RecallLogStore:
     @contextmanager
     def _transaction(self, *, writing):
         self._check_path()
-        with advisory_file_lock(self.path.with_suffix(".write.lock"), timeout_seconds=0), closing(self._open()) as conn:
-            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-                raise sqlite3.OperationalError("recall log checkpoint busy")
-            conn.execute("BEGIN IMMEDIATE")
+        lock_timeout = 0.0 if self.cancelled.is_set() else _WRITE_LOCK_TIMEOUT_S
+        with (
+            advisory_file_lock(self.path.with_suffix(".write.lock"), timeout_seconds=lock_timeout),
+            closing(self._open()) as conn,
+        ):
             self.active_connection = conn
             try:
-                self._schema(conn)
-                days, maximum, watermark = conn.execute("SELECT days,max_bytes,watermark FROM retention").fetchone()
-                if writing and (days, maximum) != (self.policy.retention_days, self.policy.max_bytes):
-                    raise ValueError("recall log policy differs from its persisted policy")
-                page_size = conn.execute("PRAGMA page_size").fetchone()[0]
-                limit = self._page_limit(maximum, page_size)
-                if conn.execute("PRAGMA page_count").fetchone()[0] > limit:
-                    raise ValueError("existing recall log exceeds WAL capacity reserve")
-                conn.execute(f"PRAGMA max_page_count={limit}")
-                if not conn.execute("PRAGMA user_version").fetchone()[0]:
-                    conn.execute("UPDATE attempts SET payload=json_remove(payload,'$.query.sha256')")
-                    conn.execute("PRAGMA user_version=1")
-                yield conn, days, watermark, page_size, limit
-                conn.commit()
-            except BaseException:
+                if self.cancelled.is_set():
+                    raise sqlite3.OperationalError("interrupted")
+                # Keep checkpoint retries snappy and immediately interruptible via cancelled.wait.
+                conn.execute("PRAGMA busy_timeout=0")
+                busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                for _ in range(_CHECKPOINT_RETRY_ATTEMPTS):
+                    if not busy or self.cancelled.is_set():
+                        break
+                    if self.cancelled.wait(_CHECKPOINT_RETRY_DELAY_S):
+                        break
+                    busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                if self.cancelled.is_set():
+                    raise sqlite3.OperationalError("interrupted")
+                if busy:
+                    raise sqlite3.OperationalError("recall log checkpoint busy")
+                conn.execute(f"PRAGMA busy_timeout={int(_SQLITE_BUSY_TIMEOUT_S * 1000)}")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self._schema(conn)
+                    days, maximum, watermark = conn.execute("SELECT days,max_bytes,watermark FROM retention").fetchone()
+                    if writing and (days, maximum) != (self.policy.retention_days, self.policy.max_bytes):
+                        raise ValueError("recall log policy differs from its persisted policy")
+                    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+                    limit = self._page_limit(maximum, page_size)
+                    if conn.execute("PRAGMA page_count").fetchone()[0] > limit:
+                        raise ValueError("existing recall log exceeds WAL capacity reserve")
+                    conn.execute(f"PRAGMA max_page_count={limit}")
+                    if not conn.execute("PRAGMA user_version").fetchone()[0]:
+                        conn.execute("UPDATE attempts SET payload=json_remove(payload,'$.query.sha256')")
+                        conn.execute("PRAGMA user_version=1")
+                    yield conn, days, watermark, page_size, limit
+                    conn.commit()
+                except BaseException:
+                    conn.set_progress_handler(None, 0)
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+                # A reader starting during this commit may retain this one image.
+                # The next writer must truncate it before appending anything else.
+                # The record is already durably committed; never turn a trailing
+                # checkpoint interruption or lock busy into a false write failure.
                 conn.set_progress_handler(None, 0)
-                conn.rollback()
-                raise
+                try:
+                    conn.execute("PRAGMA busy_timeout=50")
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.OperationalError:
+                    pass
             finally:
                 self.active_connection = None
-            # A reader starting during this commit may retain this one image.
-            # The next writer must truncate it before appending anything else.
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def write(self, record: dict) -> None:
         """Atomically expire and append; busy writers never wait or restore old dates."""

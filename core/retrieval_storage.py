@@ -15,9 +15,9 @@ import sqlite3
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import combinations
-from typing import cast
+from typing import Any, cast
 
 from ..contracts import (
     ContractError,
@@ -28,7 +28,7 @@ from .claims import canonical_time, select_effective, select_proposal
 from .delete_storage import canonical, retraction_after
 from .episodes import source_origin
 from .events import lexical_terms
-from .injection_guard import held_roots_sql
+from .injection_guard import blocked_refs, held_roots_sql
 from .recall_policy import (
     MATURE_CORPUS_SIZE,
     asks_without_answering,
@@ -58,7 +58,7 @@ from .retrieval import (
     RetrievedObject,
     SearchContext,
 )
-from .retrieval_hydration import RetrievalHydration, recall_echo, source_key
+from .retrieval_hydration import RetrievalHydration, _safe_canonical_time, recall_echo, source_key
 from .summary_storage import summarized_rows
 from .visibility import OBJECT_KINDS, object_private_blocked
 
@@ -72,7 +72,7 @@ _LEXICAL_DF_FLOOR = 64
 #: Prefer rare posting lists when the total grouping work is over budget.
 _LEXICAL_POSTING_BUDGET = 20_000
 _LEXICAL_POSTING_WINDOW = 4_096
-_LEXICAL_MIN_TERMS = 16
+_LEXICAL_MIN_TERMS = 6
 #: An ordinary-message allowance preserves hit/recency order; further byte steps discount larger bodies.
 #: These numeric scales carry forward the development/regression replay's empirical length choices.
 _LEXICAL_UNDISCOUNTED_BYTES = 4_000
@@ -134,6 +134,43 @@ def _discriminating_terms(
     return _searched_terms(tx, terms, keep, query=query)[0]
 
 
+def cached_document_frequency(tx, terms: Iterable[str], *, limit: int | None = None, conn=None) -> dict[str, int]:
+    """Return document frequencies reusing earlier counts cached on the read snapshot ``tx``.
+
+    Each entry stores ``(count, cached_cap)`` where ``cached_cap is None`` means exact and
+    ``count < cached_cap`` also proves the count is exact; a saturated entry at ``cached_cap``
+    satisfies any request with ``limit <= cached_cap`` without re-scanning ``lexical_postings``.
+    """
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("positive document frequency limit required")
+    unique = tuple(dict.fromkeys(terms))
+    if not unique:
+        return {}
+    connection = conn if conn is not None else tx._check()
+    if tx is None or not hasattr(tx, "remembered"):
+        return lexical_index.document_frequency(connection, unique, limit=limit)
+    cache: dict[str, tuple[int, int | None]] = tx.remembered(("lexical_df_cache",), dict)
+    missing: list[str] = []
+    for term in unique:
+        entry = cache.get(term)
+        if entry is None:
+            missing.append(term)
+            continue
+        count, cached_cap = entry
+        if cached_cap is not None and count >= cached_cap and (limit is None or limit > cached_cap):
+            missing.append(term)
+    if missing:
+        fetched = lexical_index.document_frequency(connection, missing, limit=limit)
+        for term in missing:
+            cache[term] = (fetched.get(term, 0), limit)
+    result: dict[str, int] = {}
+    for term in unique:
+        count, _cached_cap = cache[term]
+        if count > 0:
+            result[term] = min(count, limit) if limit is not None else count
+    return result
+
+
 def _searched_terms(
     tx,
     terms: tuple[str, ...],
@@ -157,29 +194,50 @@ def _searched_terms(
     """
     if len(terms) <= 1:
         return terms, ()
-    conn = tx._check()
     # Query expansion and followups share this snapshot's corpus size.
     ceiling = tx.remembered(("lexical_common_ceiling",), lambda: _common_term_ceiling(tx))
     cap = max(ceiling, _LEXICAL_POSTING_BUDGET + 1)
-    raw_frequencies = lexical_index.document_frequency(conn, terms, limit=cap)
+    # First check within the posting budget cap already warmed by _mature_primary_anchors.
+    # If at least _LEXICAL_MIN_TERMS post-adjusted non-protected terms already fit within
+    # the posting budget, saturated terms (> _LEXICAL_POSTING_BUDGET) can never enter
+    # searched and are excluded from kept/cut without rescanning up to the 10% ceiling.
+    probe_cap = min(cap, _LEXICAL_POSTING_BUDGET + 1)
+    raw_frequencies = cached_document_frequency(tx, terms, limit=probe_cap)
     if not raw_frequencies:
         return terms, ()
-    kept = tuple(term for term in terms if term in keep or raw_frequencies.get(term, 0) < ceiling)
-    if kept:
+    effective_ceiling = ceiling
+    if cap > probe_cap:
+        saturated = tuple(term for term in terms if term not in keep and raw_frequencies.get(term, 0) >= probe_cap)
+        if saturated:
+            probe_budget_freqs = word_document_frequencies(query, raw_frequencies) if query else raw_frequencies
+            budget_eligible = sum(
+                1
+                for term in terms
+                if term not in keep and 1 < probe_budget_freqs.get(term, 0) <= _LEXICAL_POSTING_BUDGET
+            )
+            if budget_eligible < _LEXICAL_MIN_TERMS:
+                raw_frequencies = {**raw_frequencies, **cached_document_frequency(tx, saturated, limit=cap)}
+            else:
+                effective_ceiling = probe_cap
+    kept = tuple(term for term in terms if term in keep or raw_frequencies.get(term, 0) < effective_ceiling)
+    if kept and any(term in keep or raw_frequencies.get(term, 0) > 0 for term in kept):
         budget_freqs = word_document_frequencies(query, raw_frequencies) if query else raw_frequencies
         searched = _within_posting_budget(kept, budget_freqs, keep)
         return searched, tuple(term for term in kept if term not in searched)
-    rarest = min(raw_frequencies.values())
+    common_counts = {term: count for term, count in raw_frequencies.items() if count > 0}
+    rarest = min(common_counts.values()) if common_counts else min(raw_frequencies.values())
     if rarest == cap and exact_common_counts:
-        raw_frequencies = lexical_index.document_frequency(conn, terms)
-        rarest = min(raw_frequencies.values())
-    return tuple(term for term in terms if raw_frequencies.get(term, 0) == rarest) or terms, ()
+        raw_frequencies = cached_document_frequency(tx, terms)
+        common_counts = {term: count for term, count in raw_frequencies.items() if count > 0}
+        rarest = min(common_counts.values()) if common_counts else min(raw_frequencies.values())
+    fallback = tuple(term for term in terms if term in kept or raw_frequencies.get(term, 0) == rarest) or terms
+    return fallback, ()
 
 
-def query_document_frequency(conn, terms: tuple[str, ...], *, limit: int) -> dict[str, int]:
+def query_document_frequency(conn, terms: tuple[str, ...], *, limit: int, tx=None) -> dict[str, int]:
     """Count source versions across identifier spellings, without counting any source twice."""
     variants = identifier_variants(terms)
-    counts = lexical_index.document_frequency(conn, (*terms, *variants), limit=limit)
+    counts = cached_document_frequency(tx, (*terms, *variants), limit=limit, conn=conn)
     groups: dict[str, list[str]] = {}
     for variant, original in variants.items():
         if variant in counts:
@@ -213,10 +271,10 @@ def _mature_primary_anchors(tx, query: str, terms: tuple[str, ...]) -> tuple[str
     if corpus < MATURE_CORPUS_SIZE:
         return ()
     all_terms = tuple(dict.fromkeys((*terms, *cjk_run_bigrams(query, limit=256))))[:256]
-    cap = min(max(64, corpus + 1), _LEXICAL_POSTING_BUDGET)
+    cap = min(max(64, corpus + 1), _LEXICAL_POSTING_BUDGET + 1)
     freqs: dict[str, int] = tx.remembered(
         ("auto_term_stats", all_terms),
-        lambda: query_document_frequency(conn, all_terms, limit=cap),
+        lambda: query_document_frequency(conn, all_terms, limit=cap, tx=tx),
     )
     if not query_has_specific_anchor(query, freqs, corpus):
         return ()
@@ -247,24 +305,53 @@ def _within_posting_budget(
     return tuple(term for term in terms if term in chosen or term in keep or frequencies.get(term, 0) <= 1)
 
 
-def _posting_windows(conn, terms: tuple[str, ...]) -> dict[str, int]:
+def _posting_windows(conn, terms: tuple[str, ...], *, tx=None, bilateral: bool = False) -> dict[str, int]:
     """Bound per-term ranges and share the aggregate budget after funding rare lists in full."""
+    per_term_cap = _LEXICAL_POSTING_WINDOW * 2 if bilateral else _LEXICAL_POSTING_WINDOW
     if len(terms) == 1:
-        return {terms[0]: _LEXICAL_POSTING_WINDOW}
-    counts = lexical_index.document_frequency(conn, terms, limit=_LEXICAL_POSTING_WINDOW + 1)
+        if bilateral:
+            counts = cached_document_frequency(tx, terms, limit=per_term_cap + 1, conn=conn)
+            return {terms[0]: per_term_cap} if counts.get(terms[0], 0) > per_term_cap else {}
+        return {terms[0]: per_term_cap}
+    counts = cached_document_frequency(tx, terms, limit=per_term_cap + 1, conn=conn)
     windows = {}
     # Leave room for at least one ordinary posting window even when term selection has a smaller budget.
-    remaining = max(_LEXICAL_POSTING_BUDGET, _LEXICAL_POSTING_WINDOW)
+    remaining = max(_LEXICAL_POSTING_BUDGET, per_term_cap)
     rare_first = sorted(counts.items(), key=lambda item: item[1])
     for lists_left, (term, count) in zip(range(len(counts), 0, -1), rare_first, strict=True):
-        size = min(count, _LEXICAL_POSTING_WINDOW, remaining // lists_left)
+        size = min(count, per_term_cap, remaining // lists_left)
         remaining -= size
         if size < count:
             windows[term] = size
     return windows
 
 
-def _posting_source(terms: tuple[str, ...], windows: dict[str, int]) -> tuple[str, tuple[object, ...]]:
+def _run_lexical_with_fallback(
+    run_lexical, windows: dict[str, int], remaining, *, allow_unwindowed: bool = False
+) -> tuple[list, dict[str, int]]:
+    """Run windowed lexical search, widening 4x then 16x, and unwindowed only for bounded-time queries with budget."""
+    rows = run_lexical(windows)
+    if rows or not windows:
+        return rows, windows
+    for factor in (4, 16):
+        if remaining() <= 0:
+            raise TimeoutError("lexical fallback deadline exhausted")
+        wider = {term: size * factor for term, size in windows.items()}
+        rows = run_lexical(wider)
+        if rows:
+            return rows, wider
+    if allow_unwindowed:
+        if remaining() <= 0.25:
+            raise TimeoutError("lexical unwindowed fallback deadline exhausted")
+        rows = run_lexical({})
+        if rows:
+            return rows, {}
+    return rows, {term: size * 16 for term, size in windows.items()}
+
+
+def _posting_source(
+    terms: tuple[str, ...], windows: dict[str, int], *, bilateral: bool = False
+) -> tuple[str, tuple[object, ...]]:
     """Build an index range per bounded term and one shared scan for the remaining terms."""
     statements = []
     params: list[object] = []
@@ -276,12 +363,26 @@ def _posting_source(terms: tuple[str, ...], windows: dict[str, int]) -> tuple[st
         )
         params.extend(full)
     for term, size in windows.items():
-        # Equality on the leading key lets SQLite walk (term_id, source_id) backwards without a sort.
-        statements.append(
-            "SELECT ? AS term,source_id FROM (SELECT source_id FROM lexical_postings "
-            "WHERE term_id=(SELECT term_id FROM lexical_terms WHERE term=?) ORDER BY source_id DESC LIMIT ?)"
-        )
-        params.extend((term, term, size))
+        # Equality on the leading key lets SQLite walk (term_id, source_id) without a sort.
+        if bilateral and size >= 2:
+            newest = size // 2
+            oldest = size - newest
+            statements.append(
+                "SELECT ? AS term,source_id FROM (SELECT source_id FROM lexical_postings "
+                "WHERE term_id=(SELECT term_id FROM lexical_terms WHERE term=?) ORDER BY source_id DESC LIMIT ?)"
+            )
+            params.extend((term, term, newest))
+            statements.append(
+                "SELECT ? AS term,source_id FROM (SELECT source_id FROM lexical_postings "
+                "WHERE term_id=(SELECT term_id FROM lexical_terms WHERE term=?) ORDER BY source_id ASC LIMIT ?)"
+            )
+            params.extend((term, term, oldest))
+        else:
+            statements.append(
+                "SELECT ? AS term,source_id FROM (SELECT source_id FROM lexical_postings "
+                "WHERE term_id=(SELECT term_id FROM lexical_terms WHERE term=?) ORDER BY source_id DESC LIMIT ?)"
+            )
+            params.extend((term, term, size))
     return " UNION ALL ".join(statements), tuple(params)
 
 
@@ -401,9 +502,8 @@ def _discriminating_synonyms(tx, synonyms: dict[str, str], terms: tuple[str, ...
     live = {term: original for term, original in synonyms.items() if original in terms}
     if not live:
         return {}
-    conn = tx._check()
     ceiling = tx.remembered(("lexical_common_ceiling",), lambda: _common_term_ceiling(tx))
-    frequencies = lexical_index.document_frequency(conn, live, limit=ceiling)
+    frequencies = cached_document_frequency(tx, live, limit=ceiling)
     if not frequencies:
         return {}
     return {term: original for term, original in live.items() if 0 < frequencies.get(term, 0) < ceiling}
@@ -436,21 +536,21 @@ def _identifier_order(identifiers, codes, variants) -> tuple[str, tuple[str, ...
     return fields, params, order + rank
 
 
-def _claim_visibility(context: SearchContext) -> tuple[str, tuple]:
+def _claim_visibility(context: SearchContext, *, include_held: bool = True) -> tuple[str, tuple]:
     """The fact prefilter's audience and policy, shared by every indexed intersection."""
     trusted = context.trusted_context
     scopes = tuple(sorted(trusted.allowed_scope_ids))
     automatic = "AND c.suppressed=0" if context.mode == "auto" else ""
     automatic_block = "OR b.suppressed=1" if context.mode == "auto" else ""
-    held = held_roots_sql("SELECT c.claim_id,'claim',c.claim_id")
+    held = held_roots_sql("SELECT c.claim_id,'claim',c.claim_id") if include_held else ""
+    held_clause = f"\n            AND NOT EXISTS({held})" if include_held else ""
     return (
         f"""c.scope_id IN ({_marks(scopes)}) AND c.read_blocked=0 {automatic} AND c.kind!='alias'
             AND (c.project_id IS NULL OR c.project_id=?) AND (c.branch_id IS NULL OR c.branch_id=?)
             AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='claim'
                 AND b.object_ref=c.claim_id AND (b.read_blocked=1 {automatic_block}))
             AND NOT EXISTS(SELECT 1 FROM restored_absence_blocks a
-                WHERE a.object_kind='claim' AND a.object_ref=c.claim_id)
-            AND NOT EXISTS({held})""",
+                WHERE a.object_kind='claim' AND a.object_ref=c.claim_id){held_clause}""",
         (*scopes, trusted.project_id, trusted.branch_id),
     )
 
@@ -489,11 +589,11 @@ def _claim_coverage(terms: tuple[int, ...], ref: str) -> str:
     )
 
 
-def _subject_claim_rows(tx, context, terms, *, simple: bool) -> list:
+def _subject_claim_rows(tx, context, terms, *, simple: bool, include_held: bool = False) -> list:
     """Probe subject postings; only certified heads can use current-head coverage."""
     if not terms:
         return []
-    visibility, parameters = _claim_visibility(context)
+    visibility, parameters = _claim_visibility(context, include_held=include_held)
     ids = ",".join(map(str, terms))
     coverage = "HAVING COUNT(*)*2>=MAX(p.subject_terms)" if simple else ""
     return (
@@ -514,42 +614,84 @@ def _subject_claim_rows(tx, context, terms, *, simple: bool) -> list:
     )
 
 
-def _complex_claim_rows(tx, context, needles) -> list:
+def _complex_claim_rows(
+    tx,
+    context,
+    needles,
+    *,
+    min_hits: int = 1,
+    limit: int | None = None,
+    dirty_limit: int | None = None,
+    include_held: bool = False,
+) -> list:
     """Nominate only facts whose selected subject can overlap, across all versions.
 
-    The union never certifies a score: temporal selection, conditions and state
-    still use complete versions. Only unprojected direct truth edits bypass it.
+    Uses integer term_ids on ``claim_version_postings`` and filters out indexed
+    claims whose distinct cross-version hit count cannot reach ``min_hits`` before
+    version hydration. Unprojected dirty rows are queried separately with a
+    bounded ceiling when ``dirty_limit`` is set.
     """
-    visibility, parameters = _claim_visibility(context)
-    return (
-        tx._check()
-        .execute(
-            f"""WITH nominated AS MATERIALIZED (
-            SELECT p.claim_id FROM lexical_terms t
-            CROSS JOIN claim_version_postings p INDEXED BY claim_version_subject ON p.term_id=t.term_id
-            WHERE t.term IN ({_marks(needles)}) AND p.subject_term=1
-            UNION SELECT claim_id FROM claim_lexical_dirty)
-        SELECT c.claim_id,(SELECT COUNT(*) FROM claim_lexical_postings q
-            JOIN lexical_terms qt ON qt.term_id=q.term_id
-            WHERE q.claim_id=c.claim_id AND qt.term IN ({_marks(needles)})) AS hits FROM nominated n
-        CROSS JOIN claims c ON c.claim_id=n.claim_id
-        LEFT JOIN claim_lexical_heads h ON h.claim_id=c.claim_id
-        WHERE {visibility} AND (coalesce(h.is_simple,0)=0
-            OR EXISTS(SELECT 1 FROM claim_lexical_dirty d WHERE d.claim_id=c.claim_id))""",
-            (*needles, *needles, *parameters),
-        )
-        .fetchall()
+    conn = tx._check()
+    visibility, parameters = _claim_visibility(context, include_held=include_held)
+    rows: list = []
+    term_ids = tuple(
+        int(row[0])
+        for row in conn.execute(f"SELECT term_id FROM lexical_terms WHERE term IN ({_marks(needles)})", needles)
     )
+    if term_ids:
+        id_csv = ",".join(map(str, term_ids))
+        min_hits_clause = f" WHERE hits>={int(min_hits)}" if min_hits > 1 else ""
+        limit_clause = (
+            " ORDER BY hits DESC, subj_hits DESC, active_head DESC, recorded DESC, claim_id DESC LIMIT ?"
+            if limit is not None
+            else ""
+        )
+        query_params = (*parameters, limit) if limit is not None else parameters
+        rows.extend(
+            conn.execute(
+                f"""WITH subjects AS MATERIALIZED (
+                SELECT p.claim_id, COUNT(DISTINCT p.term_id) AS subj_hits
+                FROM claim_version_postings p INDEXED BY claim_version_subject
+                WHERE p.term_id IN ({id_csv}) AND p.subject_term=1
+                GROUP BY p.claim_id),
+            scored AS (
+                SELECT c.claim_id, s.subj_hits,
+                    (cv.state IN ('active','disputed')) AS active_head,
+                    coalesce(NULLIF(h.recorded,''), cv.recorded_from, '') AS recorded,
+                    (SELECT COUNT(DISTINCT q.term_id) FROM claim_version_postings q
+                     WHERE q.claim_id=c.claim_id AND q.term_id IN ({id_csv})) AS hits
+                FROM subjects s
+                CROSS JOIN claims c ON c.claim_id=s.claim_id
+                JOIN claim_versions cv ON cv.claim_id=c.claim_id AND cv.revision=c.current_revision
+                LEFT JOIN claim_lexical_heads h ON h.claim_id=c.claim_id
+                WHERE {visibility} AND coalesce(h.is_simple,0)=0)
+            SELECT claim_id, hits FROM scored{min_hits_clause}{limit_clause}""",
+                query_params,
+            ).fetchall()
+        )
+    dirty_clause = " LIMIT ?" if dirty_limit is not None else ""
+    dirty_params = (*parameters, dirty_limit) if dirty_limit is not None else parameters
+    rows.extend(
+        conn.execute(
+            f"""SELECT c.claim_id,0 AS hits FROM claim_lexical_dirty d
+            CROSS JOIN claims c ON c.claim_id=d.claim_id
+            JOIN claim_versions cv ON cv.claim_id=c.claim_id AND cv.revision=c.current_revision
+            WHERE {visibility}
+            ORDER BY (cv.state IN ('active','disputed')) DESC, cv.recorded_from DESC, c.claim_id DESC{dirty_clause}""",
+            dirty_params,
+        ).fetchall()
+    )
+    return rows
 
 
-def _simple_claim_subset(tx, context, terms, subset, selected, limit) -> list:
+def _simple_claim_subset(tx, context, terms, subset, selected, limit, *, include_held: bool = False) -> list:
     """A final-rank prefix of one posting intersection, after all audience checks."""
     ordered = sorted(subset, key=lambda term: term[1])
     probes = " ".join(
         f"CROSS JOIN claim_lexical_postings k{i} ON k{i}.term_id=? AND k{i}.claim_id=p.claim_id"
         for i, _ in enumerate(ordered[1:])
     )
-    visibility, parameters = _claim_visibility(context)
+    visibility, parameters = _claim_visibility(context, include_held=include_held)
     excluded = f"AND p.claim_id NOT IN ({_marks(selected)})" if selected else ""
     return (
         tx._check()
@@ -589,7 +731,7 @@ def _claim_spelling_scores(names: dict[int, str], variants: dict[str, str]) -> t
     return hits, exact, spelling
 
 
-def _simple_claim_rows(tx, context, present, needed, limit, scores) -> list:
+def _simple_claim_rows(tx, context, present, needed, limit, scores, *, include_held: bool = False) -> list:
     """Exact top active heads, merging equal-hit prefixes by the final score's tie keys.
 
     Subject coverage is between one half and one. A whole extra body hit always
@@ -601,7 +743,7 @@ def _simple_claim_rows(tx, context, present, needed, limit, scores) -> list:
     if not tx._check().execute("SELECT 1 FROM claim_lexical_heads WHERE is_simple=1 LIMIT 1").fetchone():
         return []
     if scores or len(present) > 4:
-        visibility, parameters = _claim_visibility(context)
+        visibility, parameters = _claim_visibility(context, include_held=include_held)
         ids = ",".join(map(str, terms))
         hits_sql, literal_sql, spelling = scores or ("COUNT(*)", "0", "NULL")
         rank = "hits+covered DESC,recorded DESC,claim_id DESC"
@@ -628,7 +770,7 @@ def _simple_claim_rows(tx, context, present, needed, limit, scores) -> list:
         remaining = limit - len(selected)
         level = {}
         for subset in combinations(present, hits):
-            for row in _simple_claim_subset(tx, context, terms, subset, selected, remaining):
+            for row in _simple_claim_subset(tx, context, terms, subset, selected, remaining, include_held=include_held):
                 level[row["claim_id"]] = dict(row, hits=hits)
         ranked = sorted(
             level.values(), key=lambda row: (row["covered"], row["recorded"], row["claim_id"]), reverse=True
@@ -652,25 +794,28 @@ def _speaker_principal_ref(context: SearchContext) -> str | None:
     return None
 
 
-_SPEAKER_CLAIM_KINDS = frozenset({"preference", "constraint", "procedure", "decision", "fact"})
+_SPEAKER_CLAIM_KINDS = frozenset({"preference", "constraint", "procedure", "decision", "fact", "observation"})
 
 
-def _speaker_preference_rows(tx, context: SearchContext, terms: tuple[int, ...], limit: int) -> list:
+def _speaker_preference_rows(
+    tx, context: SearchContext, terms: tuple[int, ...], limit: int, *, include_held: bool = False
+) -> list:
     """Match active/proposed speaker-owned claims bound directly to the verified speaker."""
     speaker_ref = _speaker_principal_ref(context)
     if speaker_ref is None or not terms:
         return []
-    visibility, parameters = _claim_visibility(context)
+    visibility, parameters = _claim_visibility(context, include_held=include_held)
     ids = ",".join(map(str, terms))
-    cap = max(limit, 16) if limit > 0 else 64
+    cap = max(limit * 2, 24) if limit > 0 else 64
     return (
         tx._check()
         .execute(
             f"""SELECT c.claim_id, COUNT(DISTINCT p.term_id) AS hits
             FROM claims c CROSS JOIN claim_lexical_postings p ON p.claim_id=c.claim_id
-            WHERE {visibility} AND c.kind IN ('preference','constraint','procedure','decision','fact')
+            WHERE {visibility} AND c.kind IN ('preference','constraint','procedure','decision','fact','observation')
               AND c.subject=? AND p.term_id IN ({ids})
-            GROUP BY c.claim_id ORDER BY hits DESC, c.claim_id LIMIT ?""",
+            GROUP BY c.claim_id
+            ORDER BY hits DESC, (c.kind != 'observation') DESC, c.pinned DESC, c.importance DESC, c.claim_id LIMIT ?""",
             (*parameters, speaker_ref, cap),
         )
         .fetchall()
@@ -681,6 +826,13 @@ def _claim_inflections(tx, query: str, needles: tuple[str, ...]) -> dict[str, st
     requested = hard_identifiers(query) | compound_code_identifiers(query)
     hard_ids = tuple(term for term in needles if requested.intersection(hard_identifiers(term)) or term in requested)
     return _discriminating_synonyms(tx, _english_inflection_expansions(needles, hard_ids), needles)
+
+
+def _merge_claim_rows(by_id: dict[str, Any], rows) -> None:
+    for row in rows:
+        existing = by_id.get(row["claim_id"])
+        if existing is None or int(row["hits"]) > int(existing["hits"]):
+            by_id[row["claim_id"]] = row
 
 
 def _claim_rows(tx, context: SearchContext, needles: tuple[str, ...], limit: int = -1) -> list:
@@ -697,18 +849,61 @@ def _claim_rows(tx, context: SearchContext, needles: tuple[str, ...], limit: int
     needles = tuple(dict.fromkeys((*needles, *variants)))
     present, names = _claim_term_counts(tx._check(), needles)
     terms = tuple(term for term, _ in present)
-    rows = _complex_claim_rows(tx, context, needles)
+    complex_limit = None if limit < 0 or context.mode == "as_of" or context.as_of is not None else max(limit * 8, 96)
+    rows = _complex_claim_rows(
+        tx,
+        context,
+        needles,
+        min_hits=needed if limit >= 0 else 1,
+        limit=complex_limit,
+        dirty_limit=256 if (limit >= 0 and context.as_of is None) else None,
+        include_held=False,
+    )
+    simple_rows: list = []
     if present and context.mode != "as_of":
-        rows.extend(
-            _subject_claim_rows(tx, context, terms, simple=True)
-            if limit < 0
-            else _simple_claim_rows(tx, context, present, needed, limit, _claim_spelling_scores(names, spellings))
+        simple_rows = (
+            _subject_claim_rows(tx, context, terms, simple=True, include_held=False)
+            if (limit < 0 or context.as_of is not None)
+            else _simple_claim_rows(
+                tx, context, present, needed, limit, _claim_spelling_scores(names, spellings), include_held=False
+            )
         )
-    by_id = {row["claim_id"]: row for row in rows}
-    for row in _speaker_preference_rows(tx, context, terms, limit):
-        existing = by_id.get(row["claim_id"])
-        if existing is None or int(row["hits"]) > int(existing["hits"]):
-            by_id[row["claim_id"]] = row
+    speaker_rows = _speaker_preference_rows(tx, context, terms, limit, include_held=False)
+    by_id: dict[str, Any] = {}
+    _merge_claim_rows(by_id, (*rows, *simple_rows, *speaker_rows))
+    if by_id:
+        blocked = blocked_refs(tx, "claim", tuple(by_id))
+        if blocked:
+            for ref in blocked:
+                by_id.pop(ref, None)
+            # If any top complex, simple, or speaker slot was occupied by a held claim, re-fetch with SQL hold filter.
+            if limit >= 0 and rows and any(row["claim_id"] in blocked for row in rows):
+                _merge_claim_rows(
+                    by_id,
+                    _complex_claim_rows(
+                        tx,
+                        context,
+                        needles,
+                        min_hits=needed,
+                        limit=complex_limit,
+                        dirty_limit=256,
+                        include_held=True,
+                    ),
+                )
+            if (
+                limit >= 0
+                and context.as_of is None
+                and simple_rows
+                and any(row["claim_id"] in blocked for row in simple_rows)
+            ):
+                _merge_claim_rows(
+                    by_id,
+                    _simple_claim_rows(
+                        tx, context, present, needed, limit, _claim_spelling_scores(names, spellings), include_held=True
+                    ),
+                )
+            if speaker_rows and any(row["claim_id"] in blocked for row in speaker_rows):
+                _merge_claim_rows(by_id, _speaker_preference_rows(tx, context, terms, limit, include_held=True))
     return sorted(by_id.values(), key=lambda row: (-row["hits"], row["claim_id"]))
 
 
@@ -718,12 +913,23 @@ def _claim_version_for(versions, context: SearchContext, instant: str):
         return None
     if context.mode == "as_of":
         return select_effective(versions, instant, as_of=True)
-    effective = select_effective(versions, instant)
+    effective = select_effective(versions, instant, known_at=context.as_of)
     if effective is not None:
         return effective
     if context.mode == "history":
-        return max(versions, key=lambda version: version.revision)
-    return select_proposal(versions, instant)
+        pool = versions
+        if context.as_of is not None:
+            bound = canonical_time(context.as_of)
+            pool = [
+                v
+                for v in versions
+                if v.recorded_from is not None
+                and (rec := canonical_time(v.recorded_from)) is not None
+                and bound is not None
+                and rec <= bound
+            ]
+        return max(pool, key=lambda version: version.revision) if pool else None
+    return None if context.as_of is not None else select_proposal(versions, instant)
 
 
 def _claim_answers(hits: int, covered: float, term_count: int, *, proposed: bool) -> bool:
@@ -738,6 +944,227 @@ def _claim_answers(hits: int, covered: float, term_count: int, *, proposed: bool
         return False
     needed = 1 if term_count == 1 else 2
     return hits >= needed + (1 if proposed else 0)
+
+
+def _sql_utc_bound(stamp: str, *, inclusive_upper: bool = False, exclusive_upper: bool = False) -> str:
+    """Convert an ISO-8601 UTC timestamp to a 19-char second-precision wide SQL bound safe across 'Z' and '+00:00'."""
+    try:
+        dt = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(UTC)
+    except (ValueError, TypeError, AttributeError):
+        return stamp
+    floored = dt.replace(microsecond=0)
+    if inclusive_upper or (exclusive_upper and dt.microsecond > 0):
+        try:
+            floored += timedelta(seconds=1)
+        except OverflowError:
+            return "9999-12-31T23:59:60"
+    return floored.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _lexical_time_filters(
+    context: SearchContext, within: tuple[tuple[str, str], ...]
+) -> tuple[str, tuple[object, ...]]:
+    """Build optional SQL occurred_at wide bounds for as_of, since, until, and dated windows."""
+    clauses: list[str] = []
+    params: list[object] = []
+    as_of = getattr(context, "as_of", None)
+    since = getattr(context, "since", None)
+    until = getattr(context, "until", None)
+    if as_of is not None:
+        clauses.append(" AND (e.occurred_at IS NULL OR e.occurred_at<?)")
+        params.append(_sql_utc_bound(as_of, inclusive_upper=True))
+    if since is not None:
+        clauses.append(" AND e.occurred_at>=?")
+        params.append(_sql_utc_bound(since))
+    if until is not None:
+        clauses.append(" AND e.occurred_at<?")
+        params.append(_sql_utc_bound(until, inclusive_upper=True))
+    if within:
+        clauses.append(" AND (" + " OR ".join("(e.occurred_at>=? AND e.occurred_at<?)" for _ in within) + ")")
+        for start, end in within:
+            params.append(_sql_utc_bound(start))
+            params.append(_sql_utc_bound(end, exclusive_upper=True))
+    return "".join(clauses), tuple(params)
+
+
+@dataclass(frozen=True)
+class _LexicalCapSpec:
+    limit: int
+    corpus_size: int
+    initial_cap: int
+    unbounded_tail: bool
+    bilateral: bool
+    multi_spelling: bool
+
+
+def _build_lexical_cte(
+    cap: int | None,
+    *,
+    credit: str,
+    identified: str,
+    postings: str,
+    desc_order: str,
+    asc_order: str,
+    spec: _LexicalCapSpec,
+) -> tuple[str, tuple[object, ...], str]:
+    """Build the materialized lexical candidate CTE, its bound params, and the pre-cap count CTE name."""
+    if cap is None:
+        return (
+            f"WITH matched AS MATERIALIZED ("
+            f"SELECT p.source_id,COUNT(DISTINCT {credit}) AS hits,"
+            f"GROUP_CONCAT(DISTINCT hex({credit})) AS matched_term_hexes{identified} "
+            f"FROM ({postings}) p GROUP BY p.source_id)",
+            (),
+            "matched",
+        )
+    if spec.multi_spelling:
+        return (
+            f"WITH grouped AS MATERIALIZED ("
+            f"SELECT p.source_id,COUNT(DISTINCT {credit}) AS hits,"
+            f"GROUP_CONCAT(DISTINCT hex({credit})) AS matched_term_hexes{identified} "
+            f"FROM ({postings}) p GROUP BY p.source_id), "
+            f"ranked AS ("
+            f"SELECT *,ROW_NUMBER() OVER (PARTITION BY spelling ORDER BY {desc_order}) AS srn FROM grouped), "
+            f"matched AS MATERIALIZED ("
+            f"SELECT * FROM ranked "
+            f"ORDER BY CASE WHEN spelling IS NOT NULL AND srn<=4 THEN 0 ELSE 1 END, {desc_order} LIMIT ?)",
+            (cap,),
+            "grouped",
+        )
+    if spec.bilateral and cap >= 2:
+        newest = cap // 2
+        oldest = cap - newest
+        return (
+            f"WITH grouped AS MATERIALIZED ("
+            f"SELECT p.source_id,COUNT(DISTINCT {credit}) AS hits,"
+            f"GROUP_CONCAT(DISTINCT hex({credit})) AS matched_term_hexes{identified} "
+            f"FROM ({postings}) p GROUP BY p.source_id), "
+            f"matched AS MATERIALIZED ("
+            f"SELECT * FROM (SELECT * FROM grouped ORDER BY {desc_order} LIMIT ?) "
+            f"UNION "
+            f"SELECT * FROM (SELECT * FROM grouped ORDER BY {asc_order} LIMIT ?))",
+            (newest, oldest),
+            "grouped",
+        )
+    return (
+        f"WITH matched AS MATERIALIZED ("
+        f"SELECT p.source_id,COUNT(DISTINCT {credit}) AS hits,"
+        f"GROUP_CONCAT(DISTINCT hex({credit})) AS matched_term_hexes{identified} "
+        f"FROM ({postings}) p GROUP BY p.source_id ORDER BY {desc_order} LIMIT ?)",
+        (cap,),
+        "matched",
+    )
+
+
+def _execute_capped_lexical(
+    conn,
+    *,
+    query_parts: tuple[str, ...],
+    base_params: tuple[tuple[object, ...], tuple[object, ...]],
+    spec: _LexicalCapSpec,
+    remaining,
+):
+    """Pre-cap the matched CTE before joining source_events, widening until enough non-echo rows survive."""
+    (
+        credit,
+        identified,
+        postings,
+        scope_marks,
+        automatic,
+        automatic_block,
+        current,
+        time_sql,
+        identifier_order,
+        matched_prefix,
+    ) = query_parts
+    head_params, tail_params = base_params
+    desc_order = f"{matched_prefix}source_id DESC"
+    asc_order = f"{matched_prefix}source_id ASC"
+
+    def query_once(cap: int | None):
+        cte_sql, cap_params, count_cte = _build_lexical_cte(
+            cap,
+            credit=credit,
+            identified=identified,
+            postings=postings,
+            desc_order=desc_order,
+            asc_order=asc_order,
+            spec=spec,
+        )
+        if cap is None:
+            truncated_sql = "0"
+        elif count_cte == "grouped":
+            truncated_sql = (
+                "CASE WHEN (SELECT COUNT(*) FROM matched) < (SELECT COUNT(*) FROM grouped) THEN 1 ELSE 0 END"
+            )
+        else:
+            truncated_sql = f"CASE WHEN (SELECT COUNT(*) FROM matched) >= {int(cap)} THEN 1 ELSE 0 END"
+        raw_rows = conn.execute(
+            f"""{cte_sql}
+                SELECT * FROM (
+                    SELECT e.event_id,e.source_revision,e.source_id,m.hits,m.matched_term_hexes,
+                           CASE WHEN e.role='tool' AND (
+                               e.origin='memory_reinjection'
+                               OR (e.origin='imported' AND e.source_original_origin='memory_reinjection')
+                           ) THEN 1 ELSE 0 END AS is_echo,
+                           0 AS _sentinel,
+                           0 AS _truncated
+                    FROM matched m CROSS JOIN source_events e ON e.source_id=m.source_id
+                    WHERE +e.scope_id IN ({scope_marks})
+                      AND e.read_blocked=0 {automatic} AND (e.project_id IS NULL OR e.project_id=?)
+                      AND (e.branch_id IS NULL OR e.branch_id=?)
+                      AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
+                          AND b.object_ref=e.event_id AND (b.read_blocked=1 {automatic_block}))
+                      {current}{time_sql}
+                    ORDER BY CASE
+                        WHEN e.role='tool' AND (
+                            e.origin='memory_reinjection'
+                            OR (e.origin='imported' AND e.source_original_origin='memory_reinjection')
+                        ) THEN 1 ELSE 0
+                    END,
+                    {identifier_order}
+                    LIMIT ?
+                )
+                UNION ALL
+                SELECT NULL,NULL,NULL,NULL,NULL,0,1,{truncated_sql}""",
+            (*head_params, *cap_params, *tail_params, spec.limit),
+        ).fetchall()
+        truncated = False
+        rows = []
+        for row in raw_rows:
+            if row["_sentinel"]:
+                truncated = bool(row["_truncated"])
+            else:
+                rows.append(row)
+        return rows, truncated
+
+    def enough(rows) -> bool:
+        return sum(1 for row in rows if not row["is_echo"]) >= spec.limit
+
+    if spec.corpus_size <= spec.initial_cap:
+        return query_once(None)[0]
+    rows, truncated = query_once(spec.initial_cap)
+    if enough(rows) or not truncated:
+        return rows
+    for cap in (spec.initial_cap * 4, None if spec.unbounded_tail else spec.initial_cap * 16):
+        if remaining() <= 0.05:
+            if rows:
+                return rows
+            raise TimeoutError("lexical cap expansion deadline exhausted")
+        try:
+            next_rows, next_truncated = query_once(cap)
+        except (TimeoutError, sqlite3.OperationalError) as exc:
+            if rows and (
+                isinstance(exc, TimeoutError)
+                or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+                or "interrupted" in str(exc).lower()
+            ):
+                return rows
+            raise
+        rows, truncated = next_rows, next_truncated
+        if enough(rows) or not truncated:
+            break
+    return rows
 
 
 def _said_by(stamp: str | None, end: str) -> bool:
@@ -828,7 +1255,8 @@ class RetrievalStorage(RetrievalHydration):
         self.clock = clock if clock is not None else time
 
     def _remaining(self, context: SearchContext) -> float:
-        return context.deadline - self.clock.monotonic()
+        deadline = getattr(context, "deadline", None)
+        return float("inf") if deadline is None else deadline - self.clock.monotonic()
 
     def embedded_replies(self, tx, candidates, *, searched_scopes: set[str]) -> frozenset[tuple[str, str, int]]:
         """The keys of embedded non-owner event ``candidates`` the completed vector search passed over.
@@ -967,9 +1395,20 @@ class RetrievalStorage(RetrievalHydration):
         mature_anchors = _mature_primary_anchors(tx, context.query, terms)
         if mature_anchors:
             identifiers = tuple(dict.fromkeys((*identifiers, *mature_anchors)))
-        # A named day or historical search must be able to find old postings outside the recent window.
-        windowed = not within and context.mode not in {"history", "as_of"}
-        terms, cut = _searched_terms(tx, terms, keep=identifiers, query=context.query, exact_common_counts=not windowed)
+        # A named day, explicit time range, or historical search uses bilateral (newest + oldest)
+        # posting windows on ultra-common terms while scanning rare/medium terms in full.
+        as_of = getattr(context, "as_of", None)
+        since = getattr(context, "since", None)
+        until = getattr(context, "until", None)
+        windowed = (
+            not within
+            and as_of is None
+            and since is None
+            and until is None
+            and context.mode not in {"history", "as_of"}
+        )
+        bilateral = not windowed
+        terms, cut = _searched_terms(tx, terms, keep=identifiers, query=context.query, exact_common_counts=False)
         if among is not None:
             terms, cut, identifiers, hard_id_terms = (
                 tuple(term for term in group if term in among) for group in (terms, cut, identifiers, hard_id_terms)
@@ -987,58 +1426,81 @@ class RetrievalStorage(RetrievalHydration):
         synonyms.update(spellings)
         searched = (*terms, *synonyms)
         conn = tx._check()
-        windows = _posting_windows(conn, searched) if windowed else {}
+        windows = _posting_windows(conn, searched, tx=tx, bilateral=bilateral)
         credit = f"CASE p.term {' '.join('WHEN ? THEN ?' for _ in synonyms)} ELSE p.term END" if synonyms else "p.term"
         credits = tuple(value for pair in synonyms.items() for value in pair)
         scopes = tuple(sorted(context.trusted_context.allowed_scope_ids))
         scope_marks = _marks(scopes)
         identified, identifier_params, identifier_order = _identifier_order(identifiers, hard_id_terms, spellings)
-        current = "" if context.mode in {"history", "as_of"} else f"AND NOT EXISTS ({_NEWER_SOURCE})"
+        if context.mode in {"history", "as_of"}:
+            current = ""
+            current_params: tuple[object, ...] = ()
+        elif as_of is not None:
+            current = f"AND NOT EXISTS ({_NEWER_SOURCE} AND newer.occurred_at IS NOT NULL AND newer.occurred_at<?)"
+            current_params = (_sql_utc_bound(as_of),)
+        else:
+            current = f"AND NOT EXISTS ({_NEWER_SOURCE})"
+            current_params = ()
         automatic = "AND e.suppressed=0" if context.mode == "auto" else ""
         automatic_block = "OR b.suppressed=1" if context.mode == "auto" else ""
-        as_of = ""
+        time_sql, time_params = _lexical_time_filters(context, within)
         params: list[object] = [
             *scopes,
             context.trusted_context.project_id,
             context.trusted_context.branch_id,
+            *current_params,
+            *time_params,
         ]
-        if context.as_of is not None:
-            as_of = " AND (e.occurred_at IS NULL OR e.occurred_at<=?)"
-            params.append(context.as_of)
-        said = " AND (" + " OR ".join("(e.occurred_at>=? AND e.occurred_at<?)" for _ in within) + ")" if within else ""
-        params.extend(bound for window in within for bound in window)
+        corpus_size = (
+            int(
+                tx.remembered(
+                    ("lexical_corpus_size",),
+                    lambda: int(conn.execute("SELECT COUNT(*) FROM source_events").fetchone()[0] or 0),
+                )
+            )
+            if hasattr(tx, "remembered")
+            else 0
+        )
+        bounded_time = bool(within) or any(v is not None for v in (as_of, since, until))
+        initial_cap = max(limit * 64, 4096) if bounded_time else max(limit * 12, 512)
+        matched_prefix = "identified DESC, hits DESC, " if identifiers else "hits DESC, "
+        has_multi_spelling = bool(identifiers) and len((*hard_id_terms, *spellings)) > 1
+        cap_spec = _LexicalCapSpec(
+            limit=limit,
+            corpus_size=corpus_size,
+            initial_cap=initial_cap,
+            unbounded_tail=bounded_time or context.mode in {"history", "as_of"},
+            bilateral=bilateral,
+            multi_spelling=has_multi_spelling,
+        )
 
         def run_lexical(active_windows: dict[str, int]):
-            postings, posting_params = _posting_source(searched, active_windows)
-            return conn.execute(
-                f"""WITH matched AS MATERIALIZED (
-                        SELECT p.source_id,COUNT(DISTINCT {credit}) AS hits,
-                               GROUP_CONCAT(DISTINCT hex({credit})) AS matched_term_hexes{identified}
-                        FROM ({postings}) p GROUP BY p.source_id
-                    ) SELECT e.event_id,e.source_revision,e.source_id,m.hits,m.matched_term_hexes
-                    FROM matched m CROSS JOIN source_events e ON e.source_id=m.source_id
-                    WHERE +e.scope_id IN ({scope_marks})
-                      AND e.read_blocked=0 {automatic} AND (e.project_id IS NULL OR e.project_id=?)
-                      AND (e.branch_id IS NULL OR e.branch_id=?)
-                      AND NOT EXISTS(SELECT 1 FROM object_blocks b WHERE b.object_kind='event'
-                          AND b.object_ref=e.event_id AND (b.read_blocked=1 {automatic_block}))
-                      {current}{as_of}{said}
-                    ORDER BY CASE
-                        WHEN e.role='tool' AND (
-                            e.origin='memory_reinjection'
-                            OR (e.origin='imported' AND e.source_original_origin='memory_reinjection')
-                        ) THEN 1 ELSE 0
-                    END,
-                    {identifier_order}
-                    LIMIT ?""",
-                (*credits, *credits, *identifier_params, *posting_params, *params, limit),
-            ).fetchall()
+            postings, posting_params = _posting_source(searched, active_windows, bilateral=bilateral)
+            return _execute_capped_lexical(
+                conn,
+                query_parts=(
+                    credit,
+                    identified,
+                    postings,
+                    scope_marks,
+                    automatic,
+                    automatic_block,
+                    current,
+                    time_sql,
+                    identifier_order,
+                    matched_prefix,
+                ),
+                base_params=((*credits, *credits, *identifier_params, *posting_params), tuple(params)),
+                spec=cap_spec,
+                remaining=lambda: self._remaining(context),
+            )
 
-        rows = run_lexical(windows)
-        if not rows and windows:
-            # Another partition's burst can fill the recent posting slice; fall back under the caller's SQL cutoff.
-            windows = {}
-            rows = run_lexical(windows)
+        rows, windows = _run_lexical_with_fallback(
+            run_lexical,
+            windows,
+            lambda: self._remaining(context),
+            allow_unwindowed=bounded_time or context.mode in {"history", "as_of"},
+        )
         # A row found through one list can also hold terms whose lists were cut or windowed.
         verify = tuple(dict.fromkeys((*cut, *windows))) if len(searched) > 1 else cut
         held = _held_terms(tx, [row["source_id"] for row in rows], verify) if verify and rows else {}
@@ -1104,13 +1566,23 @@ class RetrievalStorage(RetrievalHydration):
             return ()
         trusted = context.trusted_context
         scopes = tuple(sorted(trusted.allowed_scope_ids))
-        current = "" if context.mode in {"history", "as_of"} else f"AND NOT EXISTS ({_NEWER_SOURCE})"
-        as_of = "AND e.occurred_at<=?" if context.as_of is not None else ""
+        if context.mode in {"history", "as_of"}:
+            current = ""
+            current_params: tuple[object, ...] = ()
+        elif context.as_of is not None:
+            current = f"AND NOT EXISTS ({_NEWER_SOURCE} AND newer.occurred_at IS NOT NULL AND newer.occurred_at<?)"
+            current_params = (_sql_utc_bound(context.as_of),)
+        else:
+            current = f"AND NOT EXISTS ({_NEWER_SOURCE})"
+            current_params = ()
+        as_of = "AND e.occurred_at<?" if context.as_of is not None else ""
         excluded = set(context.current_source_refs)
+        canon_start, canon_end = canonical_time(start), canonical_time(end)
+        canon_as_of = canonical_time(context.as_of) if context.as_of is not None else None
         rows = (
             tx._check()
             .execute(
-                f"""SELECT e.event_id,e.source_revision,
+                f"""SELECT e.event_id,e.source_revision,e.occurred_at,
                            CASE WHEN length(e.content)<=? THEN e.content END AS short
                     FROM source_events e
                     WHERE e.scope_id IN ({_marks(scopes)}) AND e.occurred_at>=? AND e.occurred_at<?
@@ -1127,11 +1599,12 @@ class RetrievalStorage(RetrievalHydration):
                 (
                     _SCOPED_SHORT_CHARS,
                     *scopes,
-                    start,
-                    end,
+                    _sql_utc_bound(start),
+                    _sql_utc_bound(end, exclusive_upper=True),
                     trusted.project_id,
                     trusted.branch_id,
-                    *((context.as_of,) if as_of else ()),
+                    *current_params,
+                    *((_sql_utc_bound(context.as_of, inclusive_upper=True),) if context.as_of is not None else ()),
                     max(limit * 4, 32),
                 ),
             )
@@ -1141,6 +1614,10 @@ class RetrievalStorage(RetrievalHydration):
             row
             for row in rows
             if source_key(row["event_id"], row["source_revision"]) not in excluded
+            and (occ := _safe_canonical_time(row["occurred_at"])) is not None
+            and (canon_start is None or occ >= canon_start)
+            and (canon_end is None or occ < canon_end)
+            and (canon_as_of is None or occ <= canon_as_of)
             and (row["short"] is None or says_something(row["short"]))
         ]
         return tuple(
@@ -1284,16 +1761,26 @@ class RetrievalStorage(RetrievalHydration):
         scopes = tuple(sorted(trusted.allowed_scope_ids))
         entries = f"AND e.entry_id IN ({_marks(scope.entry_ids)})" if scope.entry_ids else ""
         sessions = f"AND e.session_id IN ({_marks(scope.session_ids)})" if scope.session_ids else ""
-        current = "" if context.mode in {"history", "as_of"} else f"AND NOT EXISTS ({_NEWER_SOURCE})"
-        as_of = "AND e.occurred_at<=?" if context.as_of is not None else ""
+        if context.mode in {"history", "as_of"}:
+            current = ""
+            current_params: tuple[object, ...] = ()
+        elif context.as_of is not None:
+            current = f"AND NOT EXISTS ({_NEWER_SOURCE} AND newer.occurred_at IS NOT NULL AND newer.occurred_at<?)"
+            current_params = (_sql_utc_bound(context.as_of),)
+        else:
+            current = f"AND NOT EXISTS ({_NEWER_SOURCE})"
+            current_params = ()
+        as_of = "AND e.occurred_at<?" if context.as_of is not None else ""
+        canon_as_of = canonical_time(context.as_of) if context.as_of is not None else None
         excluded = set(context.current_source_refs)
         days = []
         # One statement a day, so each reads the (scope, time) index for its own window.
         for start, end in scope.windows:
+            canon_start, canon_end = canonical_time(start), canonical_time(end)
             rows = (
                 tx._check()
                 .execute(
-                    f"""SELECT e.event_id,e.source_revision,e.role,length(e.content) AS size,
+                    f"""SELECT e.event_id,e.source_revision,e.occurred_at,e.role,length(e.content) AS size,
                            CASE WHEN length(e.content)<=? THEN e.content END AS short FROM source_events e
                     WHERE e.scope_id IN ({_marks(scopes)}) AND e.occurred_at>=? AND e.occurred_at<? {entries} {sessions}
                       AND e.role IN ('user','assistant')
@@ -1309,19 +1796,28 @@ class RetrievalStorage(RetrievalHydration):
                     (
                         _SCOPED_SHORT_CHARS,
                         *scopes,
-                        start,
-                        end,
+                        _sql_utc_bound(start),
+                        _sql_utc_bound(end, exclusive_upper=True),
                         *scope.entry_ids,
                         *scope.session_ids,
                         trusted.project_id,
                         trusted.branch_id,
-                        *((context.as_of,) if as_of else ()),
+                        *current_params,
+                        *((_sql_utc_bound(context.as_of, inclusive_upper=True),) if context.as_of is not None else ()),
                         _SCOPED_SCAN_ROWS,
                     ),
                 )
                 .fetchall()
             )
-            rows = [row for row in rows if source_key(row["event_id"], row["source_revision"]) not in excluded]
+            rows = [
+                row
+                for row in rows
+                if source_key(row["event_id"], row["source_revision"]) not in excluded
+                and (occ := _safe_canonical_time(row["occurred_at"])) is not None
+                and (canon_start is None or occ >= canon_start)
+                and (canon_end is None or occ < canon_end)
+                and (canon_as_of is None or occ <= canon_as_of)
+            ]
             rows = summarized_rows(tx, context, rows, limit=limit)
             rows = [row for row in rows if row["short"] is None or says_something(row["short"])]
             # Longer messages follow shorter candidates because the compiler
@@ -1469,7 +1965,7 @@ class RetrievalStorage(RetrievalHydration):
             or not row["occurred_at"]
         ):
             return None
-        opened = canonical_time(row["occurred_at"])
+        opened = _safe_canonical_time(row["occurred_at"])
         return (row, opened) if opened is not None else None
 
     @staticmethod
@@ -1521,10 +2017,10 @@ class RetrievalStorage(RetrievalHydration):
         # Compare exact instants below before spending a reply slot.
         scan_end_stamp = cutoff.isoformat(timespec="seconds").replace("+00:00", "Z")
         followup_end = (opened_at + timedelta(seconds=TURN_FOLLOWUP_SECONDS)).isoformat(timespec="microseconds")
-        # Keep suppressed user rows as boundaries for resolution. The indexed
-        # strict scan includes the opening second so mixed timestamp precision
-        # cannot hide a subsequent user message within that second.
-        start = opened_at.strftime("%Y-%m-%dT%H:%M:%S") if strict else row["occurred_at"]
+        # Keep suppressed user rows as boundaries for resolution. Always start
+        # the indexed scan at the opening second so mixed timestamp precision
+        # (whole-second Z vs fractional UTC) cannot hide a same-second reply.
+        start = opened_at.strftime("%Y-%m-%dT%H:%M:%S")
         rows = conn.execute(
             """SELECT rowid,event_id,source_revision,source_event_key,role,origin,content_sha256,occurred_at
                FROM source_events
@@ -1860,23 +2356,32 @@ class RetrievalStorage(RetrievalHydration):
             if self._remaining(context) <= 0:
                 cut_short = True
                 break
-            fetch_limit = min(query.page_size + 1, scan_budget - scanned)
+            remaining = query.page_size - len(hydrated)
+            fetch_limit = min(remaining + 1, scan_budget - scanned)
             batch = self._collection_candidates(tx, context, query, scan_cursor, limit=fetch_limit)
             if not batch:
                 break
             scanned += len(batch)
-            has_more = len(batch) > query.page_size or (fetch_limit <= query.page_size and len(batch) >= fetch_limit)
-            for candidate in batch[: query.page_size]:
+            has_more = len(batch) > remaining or (fetch_limit <= remaining and len(batch) >= fetch_limit)
+            for idx, candidate in enumerate(batch[:remaining]):
                 if self._remaining(context) <= 0:
                     cut_short = True
                     break
                 last = candidate
                 obj = self.hydrate(tx, candidate, context)
-                if obj is None or (intervals and _collection_private_blocked(tx, intervals, candidate, obj)):
+                if (
+                    obj is None
+                    or (
+                        context.mode == "as_of" and query.object_kind == "event" and obj.temporal_status == "historical"
+                    )
+                    or (intervals and _collection_private_blocked(tx, intervals, candidate, obj))
+                ):
                     dropped = True
                 else:
                     hydrated.append(obj)
                 if len(hydrated) >= query.page_size:
+                    if idx + 1 < len(batch):
+                        has_more = True
                     break
             if last is not None:
                 epoch, digest, project_id, branch_id, mode, as_of, filters, _kind = identity
@@ -1970,14 +2475,19 @@ class RetrievalStorage(RetrievalHydration):
             elif query.object_kind != "claim":
                 filters.append(f"{rev_col}={parent_alias}.current_revision")
         elif context.mode == "as_of" and context.as_of is not None:
+            as_of_bound = _sql_utc_bound(context.as_of, inclusive_upper=True)
             if query.object_kind == "event":
-                filters.append(f"({parent_alias}.occurred_at IS NULL OR {parent_alias}.occurred_at<=?)")
-                filters.append(f"NOT EXISTS({_NEWER_SOURCE} AND (newer.occurred_at IS NULL OR newer.occurred_at<=?))")
-                params.extend((context.as_of, context.as_of))
+                filters.append(f"({parent_alias}.occurred_at IS NULL OR {parent_alias}.occurred_at<?)")
+                filters.append(
+                    f"NOT EXISTS({_NEWER_SOURCE} AND newer.occurred_at IS NOT NULL "
+                    "AND julianday(newer.occurred_at) IS NOT NULL "
+                    "AND julianday(newer.occurred_at)<julianday(?)-1e-7)"
+                )
+                params.extend((as_of_bound, context.as_of))
             elif query.object_kind != "claim":
                 # Claims stay broad here; hydrate() applies the one temporal contract.
-                filters.append(f"({version_alias}.recorded_at IS NULL OR {version_alias}.recorded_at<=?)")
-                params.append(context.as_of)
+                filters.append(f"({version_alias}.recorded_at IS NULL OR {version_alias}.recorded_at<?)")
+                params.append(as_of_bound)
         if cursor is not None:
             last = cursor.last_sort_key
             filters.append(f"({ref_col} > ? OR ({ref_col} = ? AND {rev_col} > ?))")

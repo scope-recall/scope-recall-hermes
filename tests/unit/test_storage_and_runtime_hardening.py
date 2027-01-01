@@ -204,6 +204,7 @@ def test_schema_1138_prunes_bloated_evidence_preserves_first_hand_and_uses_index
             "work_type_state",
             "source_entry_origin",
             "claim_scope_kind",
+            "claim_suppressed_partition",
         }
         assert len(PERFORMANCE_INDEXES_1138) == len(expected_1138)
         assert expected_1138 <= indexes

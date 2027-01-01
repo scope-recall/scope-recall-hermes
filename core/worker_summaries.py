@@ -419,7 +419,7 @@ def _publish_summary(storage, clock, context, item, prepared, *, started, budget
             "generation=? AND ordinal=?",
             (saved.revision, json.dumps(coverage), group["group_key"], group["generation"], group["ordinal"]),
         )
-        updated = update_progress(tx, group)
+        updated = update_progress(tx, group, now=clock.utc_now())
         if updated["state"] != "complete":
             queue_summary_part(tx, updated, group["ordinal"] + 1, clock.utc_now())
         outcome = tx.work.complete(*item.lease, now=clock.utc_now())

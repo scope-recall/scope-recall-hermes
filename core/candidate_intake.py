@@ -188,8 +188,8 @@ class CandidateIntake(CandidateTables):
         for source_ref, source_revision in lineage.evidence(conn, "claim", candidate.ref, candidate.revision):
             self._add_evidence(candidate, source_ref, source_revision, now)
 
-    def _add_evidence(self, candidate, source_ref: str, source_revision: int, now: str) -> bool:
-        source = self._tx.source(source_ref, source_revision)
+    def _add_evidence(self, candidate, source_ref: str, source_revision: int, now: str, *, _source=None) -> bool:
+        source = self._tx.source(source_ref, source_revision) if _source is None else _source
         if source is None or source.suppressed or (source.event or {}).get("origin") in ECHO_ORIGINS:
             return False
         if (source.scope_id, source.project_id, source.branch_id) != (
@@ -258,6 +258,7 @@ class CandidateIntake(CandidateTables):
         limit: int = SOURCE_MATCH_LIMIT,
         _resume: bool = False,
         _matched: list[tuple[str, int]] | None = None,
+        _deferred: bool = False,
     ) -> CandidateSourceTrigger:
         """Wake a bounded set of indexed, same-audience candidates with this source.
 
@@ -286,6 +287,17 @@ class CandidateIntake(CandidateTables):
                 prior["scheduled_count"],
                 bool(prior["truncated"]),
             )
+        if _deferred and not _resume:
+            # Read-phase candidate prematch already hit its deadline under contention; leave a durable
+            # truncated marker so the background worker links pages outside the live capture writer lease.
+            conn.execute(
+                """INSERT INTO candidate_source_triggers(
+                    source_ref,source_revision,matched_count,scheduled_count,truncated,processed_at)
+                    VALUES (?,?,0,0,1,?)
+                    ON CONFLICT(source_ref,source_revision) DO NOTHING""",
+                (source_ref, source_revision, now),
+            )
+            return CandidateSourceTrigger(source_ref, source_revision, "processed", 0, 0, True)
         # Only first-hand testimony can pose a new question (``question_digest``).  Other evidence is recorded for
         # the next evaluation and changes nothing else about the candidate: marked pending and its clock reset, a
         # candidate would wait for an evaluation nothing schedules (2,045 did in one store), and a tool output
@@ -308,7 +320,7 @@ class CandidateIntake(CandidateTables):
                         or not is_reachable(lifecycle["processing_state"], lifecycle["reason"])
                     ):
                         continue
-                if not self._add_evidence(candidate, source_ref, source_revision, now):
+                if not self._add_evidence(candidate, source_ref, source_revision, now, _source=source):
                     continue
                 matched += 1
                 if not first_hand:
@@ -522,17 +534,54 @@ class CandidateIntake(CandidateTables):
         if not refs:
             self._move(candidate.ref, candidate.revision, "waiting_evidence", "no_valid_evidence", now=now)
             return None, False
+        if not resume_suppressed and self._question_asked_already(conn, candidate, digest, rule_version):
+            return None, False
         epoch = int(conn.execute("SELECT memory_epoch FROM instance_meta WHERE singleton=1").fetchone()[0])
-        unanswerable = self._unanswerable(candidate, refs)
+        loaded_sources: dict[tuple[str, int], object] = {}
+        unanswerable = self._unanswerable(candidate, refs, loaded_sources=loaded_sources)
         if unanswerable is None:
             verdicts, judged = self._model_verdicts(candidate.ref, candidate.revision)
-            if verdicts >= AUTOMATIC_VERDICTS and not self._restated_in_unjudged(payload, refs, judged):
+            if verdicts >= AUTOMATIC_VERDICTS and not self._restated_in_unjudged(
+                payload, refs, judged, loaded_sources=loaded_sources
+            ):
                 unanswerable = REPEAT_WITHOUT_RESTATEMENT_REASON
         if unanswerable is not None:
             self._record_unanswerable(
                 candidate, refs, digest, unanswerable, epoch=epoch, now=now, rule_version=rule_version
             )
             return None, False
+        return self._queue_evaluation(
+            conn,
+            candidate,
+            refs,
+            digest,
+            rule_version=rule_version,
+            epoch=epoch,
+            now=now,
+            resume_suppressed=resume_suppressed,
+        )
+
+    @staticmethod
+    def _question_asked_already(conn, candidate, digest: str, rule_version: str) -> bool:
+        """Fast-path check for an already-recorded question before running unanswerable/verdict lookups."""
+        if (
+            conn.execute(
+                """SELECT 1 FROM candidate_evaluations WHERE candidate_ref=? AND candidate_revision=?
+                   AND evidence_fingerprint=? AND rule_version=?""",
+                (candidate.ref, candidate.revision, digest, rule_version),
+            ).fetchone()
+            is None
+        ):
+            return False
+        conn.execute(
+            "UPDATE candidate_lifecycle SET evidence_fingerprint=? WHERE candidate_ref=? AND candidate_revision=?",
+            (digest, candidate.ref, candidate.revision),
+        )
+        return True
+
+    def _queue_evaluation(
+        self, conn, candidate, refs, digest: str, *, rule_version: str, epoch: int, now: str, resume_suppressed: bool
+    ) -> tuple[int | None, bool]:
         inserted = conn.execute(
             """INSERT INTO candidate_evaluations(
                 candidate_ref,candidate_revision,evidence_fingerprint,evidence_refs_json,rule_version,
@@ -564,12 +613,16 @@ class CandidateIntake(CandidateTables):
         )
         return evaluation_id, True
 
-    def _unanswerable(self, candidate, refs) -> str | None:
+    def _unanswerable(
+        self, candidate, refs, *, loaded_sources: dict[tuple[str, int], object] | None = None
+    ) -> str | None:
         """Why no verdict on this evidence could promote the candidate; see ``core/evidence_question.py``."""
         payload = getattr(candidate, "payload", None)
         evidence = []
         for ref, revision in refs:
             source = self._tx.source(ref, revision)
+            if loaded_sources is not None:
+                loaded_sources[(ref, revision)] = source
             if source is None or source.suppressed:
                 # Unreadable evidence is the worker's fence to judge, not this one.
                 return None
@@ -660,20 +713,47 @@ class CandidateIntake(CandidateTables):
             .fetchone()[0]
         )
 
-    def _oldest_owed_page(self):
-        """The truncated trigger that has waited longest, as its source ref and revision; None when none waits."""
+    def _oldest_owed_page(self, *, exclude: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset()):
+        """The truncated trigger that has waited longest, skipping any excluded (ref, rev) pairs."""
         context, params = self._context("s.")
-        return (
+        rows = (
             self._read()
             .execute(
                 f"""SELECT t.source_ref,t.source_revision {_TRUNCATED_TRIGGERS.format(context=context)}
-                ORDER BY t.processed_at,t.source_ref,t.source_revision LIMIT 1""",
-                params,
+                ORDER BY t.processed_at,t.source_ref,t.source_revision LIMIT ?""",
+                (*params, len(exclude) + 1),
             )
-            .fetchone()
+            .fetchall()
+        )
+        for row in rows:
+            if (row["source_ref"], int(row["source_revision"])) not in exclude:
+                return row
+        return None
+
+    def oldest_owed_source(
+        self, *, exclude: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset()
+    ) -> tuple[str, int] | None:
+        """Identify the next truncated trigger (source_ref, source_revision) without running candidate matching."""
+        row = self._oldest_owed_page(exclude=exclude)
+        if row is None:
+            return None
+        return str(row["source_ref"]), int(row["source_revision"])
+
+    def defer_source_page(self, source_ref: str, source_revision: int, *, now: str) -> bool:
+        """Move a slow truncated trigger to the back of the FIFO queue so it cannot head-of-line starve others."""
+        return bool(
+            self._write()
+            .execute(
+                "UPDATE candidate_source_triggers SET processed_at=? "
+                "WHERE source_ref=? AND source_revision=? AND truncated=1",
+                (utc(now), source_ref, int(source_revision)),
+            )
+            .rowcount
         )
 
-    def next_source_page(self) -> tuple[str, int, list[tuple[str, int]] | None] | None:
+    def next_source_page(
+        self, *, target: tuple[str, int] | None = None
+    ) -> tuple[str, int, list[tuple[str, int]] | None] | None:
         """The next page a truncated trigger owes, chosen in a read: its source and the candidates it names.
 
         Finding the candidates is most of a page: every candidate that shares a term with the source is
@@ -683,16 +763,20 @@ class CandidateIntake(CandidateTables):
         ``resume_source_pages(page=...)`` then links in a write of its own, checking each candidate again.
         The candidates are ``None`` when the source is gone: that write closes the trigger.
         """
-        row = self._oldest_owed_page()
-        if row is None:
-            return None
-        source = self._tx.source(row["source_ref"], row["source_revision"])
-        current = self._tx.sources.source_current(row["source_ref"])
+        if target is None:
+            row = self._oldest_owed_page()
+            if row is None:
+                return None
+            source_ref, source_revision = str(row["source_ref"]), int(row["source_revision"])
+        else:
+            source_ref, source_revision = target
+        source = self._tx.source(source_ref, source_revision)
+        current = self._tx.sources.source_current(source_ref)
         if source is None or source.suppressed or current is None or current.revision != source.revision:
-            return row["source_ref"], row["source_revision"], None
+            return source_ref, source_revision, None
         return (
-            row["source_ref"],
-            row["source_revision"],
+            source_ref,
+            source_revision,
             [
                 (match["candidate_ref"], match["candidate_revision"])
                 for match in self._candidates_mentioned_by(source, SOURCE_MATCH_LIMIT + 1)
@@ -735,7 +819,8 @@ class CandidateIntake(CandidateTables):
                 raise
             # Deleted, suppressed or superseded evidence cannot wake more claims.
             self._write().execute(
-                "UPDATE candidate_source_triggers SET truncated=0,processed_at=? WHERE source_ref=? AND source_revision=?",
+                "UPDATE candidate_source_triggers SET truncated=0,processed_at=? "
+                "WHERE source_ref=? AND source_revision=?",
                 (now, source_ref, source_revision),
             )
             return 0

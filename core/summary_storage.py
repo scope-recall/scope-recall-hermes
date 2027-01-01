@@ -260,11 +260,15 @@ def _legacy_changed(group, signature, failure):
     )
 
 
-def queue_summaries(tx, *, now, limit=128, enabled=True):
+def queue_summaries(tx, *, now, limit=128, enabled=True, remaining=None):
     """Discover one old-source page and queue at most eight ended groups for the budgeted worker."""
     if not enabled:
         return 0
+    if remaining is not None and remaining() <= 0.02:
+        return 0
     _discover(tx, limit)
+    if remaining is not None and remaining() <= 0.02:
+        return 0
     ctx = tx.context
     audience = (
         "groups:"
@@ -274,17 +278,21 @@ def queue_summaries(tx, *, now, limit=128, enabled=True):
     )
     conn = tx._check(write=True)
     conn.execute("INSERT OR IGNORE INTO summary_backfill(audience) VALUES(?)", (audience,))
-    position = conn.execute("SELECT position FROM summary_backfill WHERE audience=?", (audience,)).fetchone()[0]
-    rows = _scheduling_page(tx, position, include_complete=True)
-    if position and not rows:
+    start_position = conn.execute("SELECT position FROM summary_backfill WHERE audience=?", (audience,)).fetchone()[0]
+    rows = _scheduling_page(tx, start_position, include_complete=True)
+    if start_position and not rows:
         rows = _scheduling_page(tx, 0, include_complete=True)
-    queued, position = 0, 0
+    queued = 0
+    position = 0
+    advanced = False
     for row in rows:
-        if queued == 8:
+        if queued == 8 or (remaining is not None and remaining() <= 0.02):
             break
         position = row["position"]
+        advanced = True
         queued += _queue_group(tx, row, now)
-    conn.execute("UPDATE summary_backfill SET position=? WHERE audience=?", (position, audience))
+    if not rows or advanced:
+        conn.execute("UPDATE summary_backfill SET position=? WHERE audience=?", (position, audience))
     return queued
 
 
@@ -316,6 +324,9 @@ def _queue_group(tx, group, now):
         if changed:
             _retire_failed_source_pages(tx, group)
         set_summary_state(tx, group, "complete")
+        from .summary_parts import enqueue_completed_summary_embeds
+
+        enqueue_completed_summary_embeds(tx, group, now=now)
     elif changed or group["signature"] != signature or group["no_work"]:
         return schedule_summary_generation(tx, group, members, signature, now=now)
     return False

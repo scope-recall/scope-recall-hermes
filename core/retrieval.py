@@ -25,9 +25,18 @@ MAX_PACKET_ITEMS = 30
 
 ObjectKind = Literal["event", "claim", "episode", "artifact", "reference"]
 CandidateChannel = Literal[
-    "lexical", "claim_lexical", "exact_ref", "vector", "recent_raw", "relation", "background", "scoped", "dated"
+    "lexical",
+    "claim_lexical",
+    "exact_ref",
+    "vector",
+    "recent_raw",
+    "relation",
+    "background",
+    "scoped",
+    "dated",
+    "overview",
 ]
-RecallMode = Literal["auto", "current", "history", "as_of", "method"]
+RecallMode = Literal["auto", "current", "history", "as_of", "method", "overview"]
 Coverage = Literal["complete_for_query", "partial", "unknown"]
 Answerability = Literal["supported", "partial", "ambiguous", "unknown"]
 _ACTOR_CONTEXTS = frozenset({"primary", "subagent", "cron", "flush"})
@@ -201,6 +210,9 @@ class SearchContext:
     conversation_window_refs: tuple[str, ...] = ()
     #: Execution context controlling paid LLM gatekeeper eligibility.
     actor_context: str = "primary"
+    #: Optional explicit UTC time-range bounds supplied on a recall request.
+    since: str | None = None
+    until: str | None = None
 
     @property
     def automatic_injection(self) -> bool:
@@ -228,13 +240,9 @@ class SearchContext:
 
         if self.in_context_since is not None and not isinstance(self.in_context_since, NativeContextBoundary):
             object.__setattr__(self, "in_context_since", utc_timestamp(self.in_context_since))
-        if self.mode not in {"auto", "current", "history", "as_of", "method"}:
+        if self.mode not in {"auto", "current", "history", "as_of", "method", "overview"}:
             raise ContractError("INPUT_INVALID", "mode")
-        if self.mode == "as_of" and self.as_of is None:
-            raise ContractError("INPUT_INVALID", "as_of")
-        if self.as_of is not None:
-            object.__setattr__(self, "as_of", utc_timestamp(self.as_of))
-        object.__setattr__(self, "now", utc_timestamp(self.now))
+        self._validate_time_fields()
         if type(self.deadline) not in (int, float) or not math.isfinite(self.deadline):
             raise ContractError("INPUT_INVALID", "deadline")
         if not isinstance(self.limits, SearchLimits):
@@ -244,6 +252,21 @@ class SearchContext:
         _require_distinct_refs(self.focus_refs, 4, 240, "focus_refs")
         _require_distinct_refs(self.current_source_refs, MAX_CURRENT_SOURCE_REFS, 300, "current_source_refs")
         self._validate_gatekeeper_fields()
+
+    def _validate_time_fields(self) -> None:
+        if self.mode == "as_of" and self.as_of is None:
+            raise ContractError("INPUT_INVALID", "as_of")
+        if self.as_of is not None:
+            object.__setattr__(self, "as_of", utc_timestamp(self.as_of))
+        if self.since is not None:
+            object.__setattr__(self, "since", utc_timestamp(self.since))
+        if self.until is not None:
+            object.__setattr__(self, "until", utc_timestamp(self.until))
+        if self.since is not None and self.until is not None and self.since > self.until:
+            raise ContractError("INPUT_INVALID", "since")
+        if self.since is not None and self.as_of is not None and self.since > self.as_of:
+            raise ContractError("INPUT_INVALID", "since")
+        object.__setattr__(self, "now", utc_timestamp(self.now))
 
     def _validate_gatekeeper_fields(self) -> None:
         if (
@@ -296,6 +319,8 @@ class SearchContext:
             conversation_window=extra.get("conversation_window", ()),
             conversation_window_refs=extra.get("conversation_window_refs", ()),
             actor_context=extra.get("actor_context", "primary"),
+            since=payload.get("since"),
+            until=payload.get("until"),
         )
 
 
@@ -348,6 +373,7 @@ class CandidateRef:
             "background",
             "scoped",
             "dated",
+            "overview",
         }:
             raise ContractError("INPUT_INVALID", "candidate_source")
         if type(self.rank) is not int or self.rank < 1:
@@ -477,7 +503,7 @@ class PageCursor:
             raise ContractError("INPUT_INVALID", "cursor_epoch")
         if type(self.scope_digest) is not str or len(self.scope_digest) != 64:
             raise ContractError("INPUT_INVALID", "cursor_scope")
-        if self.mode not in {"auto", "current", "history", "as_of", "method"}:
+        if self.mode not in {"auto", "current", "history", "as_of", "method", "overview"}:
             raise ContractError("INPUT_INVALID", "cursor_mode")
         if type(self.last_sort_key) is not tuple or len(self.last_sort_key) != 3:
             raise ContractError("INPUT_INVALID", "cursor_sort")

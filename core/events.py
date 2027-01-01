@@ -234,10 +234,16 @@ def version_suffixes(text: str) -> frozenset[str]:
 #: Hermes store's 168,000 sources, each embedded, and 212,773 of a shared store's (68%).
 _WITHHELD_TOOL_OUTPUT = re.compile(r"Tool execution summary\b.*\b(?:output omitted|output_preview=omitted)\b", re.S)
 #: The same placeholders as a condition on ``source_events e``, cheap enough to test before the role.  Leading
-#: whitespace is passed over as ``withheld_tool_output`` passes it over.
+#: whitespace is passed over as ``withheld_tool_output`` passes it over.  Checking the first 64 characters first avoids
+#: reading multi-page overflow blobs on ordinary large tool outputs while keeping exact equivalence even for inputs
+#: with >42 leading whitespace characters (len('Tool execution summary') == 22).
 WITHHELD_TOOL_OUTPUT_SQL = (
-    "ltrim(e.content, char(32,9,10,13)) LIKE 'Tool execution summary%' AND "
-    "(e.content LIKE '%output omitted%' OR e.content LIKE '%output_preview=omitted%')"
+    "("
+    "ltrim(substr(e.content, 1, 64), char(32,9,10,13)) LIKE 'Tool execution summary%' "
+    "OR (length(ltrim(substr(e.content, 1, 64), char(32,9,10,13))) < 22 "
+    "AND substr(e.content, 65, 1) != '' "
+    "AND ltrim(e.content, char(32,9,10,13)) LIKE 'Tool execution summary%')"
+    ") AND (e.content LIKE '%output omitted%' OR e.content LIKE '%output_preview=omitted%')"
 )
 #: The tool's own error text, the one part of a placeholder that is the output's: 4,348 of a shared store's carry
 #: one ("...; error=<up to 160 characters>; output_preview=omitted").

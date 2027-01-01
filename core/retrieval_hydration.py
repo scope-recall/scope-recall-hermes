@@ -52,13 +52,18 @@ from .summary_validity import is_conversation_summary, summary_live, summary_ori
 from .visibility import CLOSED_INTENTION_STATES, allowed, allowed_refs, check_claim_release
 
 #: Modes in which a delivered source must still be live, not merely visible.
-LIVE_MODES = frozenset({"auto", "current", "method"})
+LIVE_MODES = frozenset({"auto", "current", "method", "overview"})
 
 
 _HEAD_TABLES = {
     "episode": ("episodes", "episode_id"),
     "artifact": ("artifacts", "artifact_id"),
     "reference": ("reference_bindings", "reference_id"),
+}
+_VERSION_TABLES = {
+    "episode": ("episode_versions", "episode_id"),
+    "artifact": ("artifact_versions", "artifact_id"),
+    "reference": ("reference_versions", "reference_id"),
 }
 
 
@@ -233,7 +238,11 @@ def _deliverable_source(tx, ref: str, revision: int, mode: str) -> bool:
         source = tx.claims.require_live_source(ref, revision) if mode in LIVE_MODES else tx.source(ref, revision)
     except ContractError:
         return False
-    return source is not None and not (source.suppressed and mode == "auto")
+    return (
+        source is not None
+        and not (source.suppressed and mode in LIVE_MODES)
+        and (mode not in LIVE_MODES or allowed(tx, "event", ref, automatic=True))
+    )
 
 
 def _has_first_hand_root(tx, evidence: Iterable[str]) -> bool:
@@ -388,12 +397,19 @@ def replacements(obj: RetrievedObject) -> tuple[tuple[str, str, int], ...]:
     return tuple((str(kind), str(ref), int(revision)) for kind, ref, revision in keys)
 
 
-def _said(source) -> str | None:
-    """When a source was said (``canonical_time``), or None when it does not say or says it unreadably."""
+def _safe_canonical_time(value: object) -> str | None:
+    """Parse an ISO timestamp safely, returning None on missing, naive, or malformed values."""
+    if not isinstance(value, str) or not value:
+        return None
     try:
-        return canonical_time(source.event.get("occurred_at"))
+        return canonical_time(value)
     except ContractError:
         return None
+
+
+def _said(source) -> str | None:
+    """When a source was said (``canonical_time``), or None when it does not say or says it unreadably."""
+    return _safe_canonical_time(source.event.get("occurred_at"))
 
 
 def _newest(stamps: Iterable[str | None]) -> str | None:
@@ -492,6 +508,8 @@ class RetrievalHydration:
         They are loaded together first (``Transaction.prefetch_sources``): what follows reads each of them again.
         """
         _prefetch(tx, pairs)
+        if context.mode in LIVE_MODES and pairs:
+            allowed_refs(tx, "event", (ref for ref, _ in pairs), automatic=True)
         refs = []
         for source_ref, source_revision in pairs:
             if not tx.remembered(
@@ -513,7 +531,7 @@ class RetrievalHydration:
         for candidate in candidates:
             by_kind.setdefault(candidate.kind, []).append(candidate)
         for kind, items in by_kind.items():
-            allowed_refs(tx, kind, (item.ref for item in items), automatic=context.mode == "auto")
+            allowed_refs(tx, kind, (item.ref for item in items), automatic=context.mode in LIVE_MODES)
         events = tuple((item.ref, item.revision) for item in by_kind.get("event", ()))
         _prefetch(tx, events)
         if "claim" in by_kind:
@@ -598,7 +616,7 @@ class RetrievalHydration:
 
     def _hydrate(self, tx, candidate: CandidateRef, context: SearchContext) -> RetrievedObject | None:
         """Apply the canonical visibility, evidence and publication gates to one object."""
-        if not allowed(tx, candidate.kind, candidate.ref, automatic=context.mode == "auto"):
+        if not allowed(tx, candidate.kind, candidate.ref, automatic=context.mode in LIVE_MODES):
             return None
         load = {"event": self._hydrate_event, "claim": self._hydrate_claim}.get(candidate.kind, self._hydrate_versioned)
         obj = load(tx, candidate, context)
@@ -615,23 +633,33 @@ class RetrievalHydration:
 
     def _hydrate_event(self, tx, candidate: CandidateRef, context: SearchContext) -> RetrievedObject | None:
         source = tx.source(candidate.ref, candidate.revision)
-        if source is None or (context.mode == "auto" and source.suppressed):
+        if source is None or (context.mode in LIVE_MODES and source.suppressed):
             return None
         obsolete, only_obsolete = lineage.source_evidence_status(
-            tx, source.ref, source.revision, context.now, include_history=context.mode in {"history", "as_of"}
+            tx,
+            source.ref,
+            source.revision,
+            context.as_of or context.now,
+            include_history=context.mode in {"history", "as_of"},
+            known_at=context.as_of,
         )
         if _should_withhold_obsolete(tx, obsolete, only_obsolete, context):
             tx.withheld_evidence.add((source.ref, source.revision))
             return None
-        if context.mode in LIVE_MODES and not _source_live(tx, candidate.ref, candidate.revision):
+        if (
+            context.mode in LIVE_MODES
+            and context.as_of is None
+            and not _source_live(tx, candidate.ref, candidate.revision)
+        ):
             return None
         if not in_time_window(source.event.get("occurred_at"), context):
             return None
-        newer_sql = "SELECT 1 FROM source_events newer WHERE newer.source_group_key=(SELECT source_group_key FROM source_events WHERE event_id=? AND source_revision=?) AND newer.source_revision>?"
+        newer_sql = (
+            "SELECT 1 FROM source_events newer "
+            "WHERE newer.source_group_key=(SELECT source_group_key FROM source_events WHERE event_id=? AND source_revision=?) "
+            "AND newer.source_revision>?"
+        )
         newer_params: list[object] = [candidate.ref, candidate.revision, candidate.revision]
-        if context.as_of is not None:
-            newer_sql += " AND (newer.occurred_at IS NULL OR newer.occurred_at<=?)"
-            newer_params.append(context.as_of)
         if context.as_of is None:
             # Prefetch records whether each source version is its group's head.
             # That answer is stable for this read snapshot; as-of needs its own
@@ -641,7 +669,27 @@ class RetrievalHydration:
                 lambda: tx._check().execute(newer_sql, newer_params).fetchone() is None,
             )
         else:
-            superseded = tx._check().execute(newer_sql, newer_params).fetchone() is not None
+            probe_sql = (
+                newer_sql
+                + " AND (newer.occurred_at IS NULL OR julianday(newer.occurred_at) IS NULL"
+                + " OR julianday(?) IS NULL OR julianday(newer.occurred_at)<=julianday(?)+1e-7)"
+            )
+            if tx._check().execute(probe_sql, [*newer_params, context.as_of, context.as_of]).fetchone() is None:
+                superseded = False
+            else:
+                canon_as_of = _safe_canonical_time(context.as_of)
+                rows_sql = newer_sql.replace("SELECT 1 FROM", "SELECT newer.occurred_at FROM", 1)
+                superseded = any(
+                    row[0] is None
+                    or (
+                        canon_as_of is not None
+                        and (rec := _safe_canonical_time(row[0])) is not None
+                        and rec <= canon_as_of
+                    )
+                    for row in tx._check().execute(rows_sql, newer_params).fetchall()
+                )
+            if context.mode in LIVE_MODES and superseded:
+                return None
         replaced = () if superseded else self.source_replacements(tx, source, context)
         event = source.event
         context_meta = bounded_source_context(event.get("source_context"))
@@ -679,7 +727,7 @@ class RetrievalHydration:
         the sources it stands on, deliverable and said after it (``_later_evidence``).  None when it states no value,
         or a value that still holds or that nothing active replaced; none outside the live modes, whose reads of the
         past are left as they are.  ``prefetch`` loads what this reads for a round's messages together."""
-        if context.mode not in LIVE_MODES:
+        if context.mode not in LIVE_MODES or context.as_of is not None:
             return ()
         pair = (source.ref, source.revision)
         holding = tx.remembered(
@@ -736,38 +784,59 @@ class RetrievalHydration:
         starts = (canonical_time(instead.valid_from), canonical_time(stated.valid_from))
         return evidence if dated_after(*starts, times, [own] if own else []) else ()
 
+    @staticmethod
+    def _claim_version_admitted(
+        versions, version, context: SearchContext, effective, instant: str
+    ) -> tuple[bool, bool]:
+        """Return (admitted, admitted_proposal) enforcing as_of recording bounds across all recall modes."""
+        if context.mode == "history":
+            if context.as_of is not None:
+                rec = _safe_canonical_time(version.recorded_from)
+                bound = _safe_canonical_time(context.as_of)
+                if rec is None or bound is None or rec > bound:
+                    return False, False
+            return True, False
+        if effective is not None:
+            return effective.revision == version.revision, False
+        # A claim qualification never promoted has no effective version,
+        # which in a real store is almost the whole derived layer.
+        # Admit the proposal head instead; it stays labelled below
+        # (temporal_status "historical", claim_state and
+        # qualification_reason in metadata) so it cannot be mistaken
+        # for settled truth.  as_of stays excluded: a proposal answers
+        # nothing about a past instant.
+        proposal = (
+            None if (context.mode == "as_of" or context.as_of is not None) else select_proposal(versions, instant)
+        )
+        if proposal is None or proposal.revision != version.revision:
+            return False, False
+        return True, True
+
     def _hydrate_claim(self, tx, candidate: CandidateRef, context: SearchContext) -> RetrievedObject | None:
         versions = tx.claims.versions(candidate.ref)
         version = next((item for item in versions if item.revision == candidate.revision), None)
         if (
             version is None
-            or (context.mode == "auto" and version.suppressed)
+            or (context.mode in LIVE_MODES and version.suppressed)
             or not reflection_live(tx, version, query_scope=context.scope, excluded=context.current_source_refs)
-        ):
-            return None
-        if is_conversation_summary(version) and not summary_live(
-            tx, version.ref, version.revision, query_scope=context.scope, excluded=context.current_source_refs
+            or (
+                is_conversation_summary(version)
+                and not summary_live(
+                    tx, version.ref, version.revision, query_scope=context.scope, excluded=context.current_source_refs
+                )
+            )
         ):
             return None
         instant = context.as_of or context.now
-        effective = select_effective(versions, instant, as_of=context.mode == "as_of")
-        admitted_proposal = False
-        if context.mode != "history":
-            if effective is not None:
-                if effective.revision != version.revision:
-                    return None
-            else:
-                # A claim qualification never promoted has no effective version,
-                # which in a real store is almost the whole derived layer.
-                # Admit the proposal head instead; it stays labelled below
-                # (temporal_status "historical", claim_state and
-                # qualification_reason in metadata) so it cannot be mistaken
-                # for settled truth.  as_of stays excluded: a proposal answers
-                # nothing about a past instant.
-                proposal = None if context.mode == "as_of" else select_proposal(versions, instant)
-                if proposal is None or proposal.revision != version.revision:
-                    return None
-                admitted_proposal = True
+        effective = select_effective(
+            versions,
+            instant,
+            as_of=context.mode == "as_of",
+            known_at=context.as_of if (context.mode != "as_of" and context.as_of is not None) else None,
+        )
+        admitted, admitted_proposal = self._claim_version_admitted(versions, version, context, effective, instant)
+        if not admitted:
+            return None
         payload = version.payload
         intention = payload.get("intention") if payload.get("kind") == "intention" else None
         if intention and intention.get("state") in CLOSED_INTENTION_STATES and context.mode in LIVE_MODES:
@@ -809,6 +878,13 @@ class RetrievalHydration:
             if source is not None:
                 origins.append(source.event["origin"])
                 witnessed.append(tx.sources.witnessed_at(source))
+        occurred = _newest(witnessed)
+        if (
+            context.since is not None
+            or context.until is not None
+            or (context.mode != "as_of" and context.as_of is not None)
+        ) and not in_time_window(occurred, context):
+            return None
         origin = next((item for item in origins if item == "human_direct"), origins[0] if origins else "origin_unknown")
         if is_conversation_summary(version):
             origin = summary_origin(tx, version.ref, version.revision)
@@ -827,7 +903,7 @@ class RetrievalHydration:
             *((("judgement", "awaited"),) if awaited else ()),
             *_evidence_metadata(tx, evidence),
             # A claim was last said when its newest evidence was.
-            *_occurred_metadata(_newest(witnessed)),
+            *_occurred_metadata(occurred),
         )
         return RetrievedObject(
             candidate.ref,
@@ -846,17 +922,74 @@ class RetrievalHydration:
             metadata=metadata,
         )
 
+    @staticmethod
+    def _effective_versioned_head(tx, candidate: CandidateRef, context: SearchContext) -> int | None:
+        """Resolve the visible head revision for a versioned object, respecting ``as_of`` fences."""
+        table, key = _HEAD_TABLES[candidate.kind]
+        head = tx._check().execute(f"SELECT current_revision FROM {table} WHERE {key}=?", (candidate.ref,)).fetchone()
+        if head is None:
+            return None
+        if context.as_of is None:
+            return int(head["current_revision"])
+        vtable, vkey = _VERSION_TABLES[candidate.kind]
+        bound = _safe_canonical_time(context.as_of)
+        vrows = (
+            tx._check()
+            .execute(
+                f"SELECT revision,recorded_at FROM {vtable} WHERE {vkey}=? ORDER BY revision ASC",
+                (candidate.ref,),
+            )
+            .fetchall()
+        )
+        as_of_revs = [
+            int(vrow["revision"])
+            for vrow in vrows
+            if bound is None
+            or vrow["recorded_at"] is None
+            or (rec := _safe_canonical_time(vrow["recorded_at"])) is None
+            or rec <= bound
+        ]
+        if candidate.revision not in as_of_revs:
+            return None
+        effective_head = max(as_of_revs)
+        if context.mode in LIVE_MODES and candidate.revision != effective_head:
+            return None
+        return effective_head
+
+    @staticmethod
+    def _lineage_unsuppressed(tx, kind: str, ref: str, revision: int) -> bool:
+        """Verify all recorded lineage sources are unsuppressed and live-allowed in O(1) SQL statements."""
+        pairs = tuple(dict.fromkeys(lineage.evidence(tx._check(), kind, ref, revision)))
+        if not pairs:
+            return True
+        refs = tuple(dict.fromkeys(src_ref for src_ref, _ in pairs))
+        if len(allowed_refs(tx, "event", refs, automatic=True)) != len(refs):
+            return False
+        row = (
+            tx._check()
+            .execute(
+                "SELECT COUNT(*) FROM json_each(?) j "
+                "WHERE EXISTS(SELECT 1 FROM source_events e WHERE e.event_id=json_extract(j.value,'$[0]') "
+                "AND e.source_revision=json_extract(j.value,'$[1]') AND e.suppressed=0 AND e.read_blocked=0) "
+                "AND NOT EXISTS(SELECT 1 FROM source_events e WHERE e.event_id=json_extract(j.value,'$[0]') "
+                "AND e.source_revision=json_extract(j.value,'$[1]') AND (e.suppressed!=0 OR e.read_blocked!=0))",
+                (json.dumps([[src_ref, src_rev] for src_ref, src_rev in pairs], separators=(",", ":")),),
+            )
+            .fetchone()
+        )
+        return row is not None and int(row[0]) == len(pairs)
+
     def _hydrate_versioned(self, tx, candidate: CandidateRef, context: SearchContext) -> RetrievedObject | None:
         """Episodes, artifacts and references: head-revision objects with evidence links."""
         repositories = {"episode": tx.episodes, "artifact": tx.artifacts, "reference": tx.references}
         obj = repositories[candidate.kind].get(
-            candidate.ref, candidate.revision if context.mode in {"history", "as_of"} else None
+            candidate.ref,
+            candidate.revision if (context.mode in {"history", "as_of"} or context.as_of is not None) else None,
         )
-        if obj is None or (context.mode == "auto" and obj.suppressed) or obj.revision != candidate.revision:
+        if obj is None or (context.mode in LIVE_MODES and obj.suppressed) or obj.revision != candidate.revision:
             return None
-        table, key = _HEAD_TABLES[candidate.kind]
-        head = tx._check().execute(f"SELECT current_revision FROM {table} WHERE {key}=?", (candidate.ref,)).fetchone()
-        if head is None:
+        effective_head_revision = self._effective_versioned_head(tx, candidate, context)
+        if effective_head_revision is None:
             return None
         object_gaps = getattr(obj, "gaps", ())
         if context.mode in LIVE_MODES and any(gap in object_gaps for gap in STALE_RESUME_GAPS):
@@ -872,6 +1005,12 @@ class RetrievalHydration:
                 )
             )
             evidence = self._deliverable(tx, tuple(parse_source_ref(ref) for ref in refs), context)
+            if (
+                evidence is not None
+                and context.mode in LIVE_MODES
+                and not self._lineage_unsuppressed(tx, "episode", candidate.ref, candidate.revision)
+            ):
+                return None
         else:
             evidence = self._evidence(tx, candidate.kind, candidate.ref, candidate.revision, context)
         if evidence is None:
@@ -880,10 +1019,23 @@ class RetrievalHydration:
         if status_unknown:
             status = "unknown"
         else:
-            status = "current" if candidate.revision == head["current_revision"] else "historical"
+            status = "current" if candidate.revision == effective_head_revision else "historical"
+        witnessed = [
+            tx.sources.witnessed_at(source)
+            for ref in evidence
+            if (source := tx.source(*parse_source_ref(ref))) is not None
+        ]
+        occurred = _newest(witnessed)
+        if (
+            context.since is not None
+            or context.until is not None
+            or (context.mode != "as_of" and context.as_of is not None)
+        ) and not in_time_window(occurred, context):
+            return None
         metadata = [("gaps", json.dumps(tuple(object_gaps), ensure_ascii=False))]
         metadata.extend(_evidence_metadata(tx, evidence))
         if candidate.kind == "episode":
+            metadata.extend(_occurred_metadata(occurred))
             metadata.extend(self._episode_source_metadata(tx, candidate.ref, obj))
         applies = applicability(context, obj.project_id, obj.branch_id)
         if "environment_needs_revalidation" in object_gaps:

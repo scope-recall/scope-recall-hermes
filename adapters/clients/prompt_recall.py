@@ -567,8 +567,9 @@ class PromptRecall:
         if server is None and raw_answer is not None:
             raw_fields = raw_answer[1]
             raw_reason = raw_fields.get("last_reason")
-            if raw_reason in {"deadline_exceeded", "recall_incomplete"} and not server_own_vector_fault(
-                raw_fields.get("recall_vector_gap")
+            raw_gap = raw_fields.get("recall_vector_gap")
+            if raw_reason in {"deadline_exceeded", "recall_incomplete"} and (
+                not server_own_vector_fault(raw_gap) or self._hook.remaining(retry) < _LOCAL_RECALL_RESERVE_S
             ):
                 # KeptRecaller already spent this request's recall budget in-process; starting a second
                 # cold recall with near-zero remaining time only logs a duplicate timeout in recall.sqlite3.
@@ -577,6 +578,26 @@ class PromptRecall:
         reason = self._hook.diagnostics.last_reason
         own = self._fallback(own_call, retry)
         return self._choose_after_fallback(server, own, reason)
+
+    def _read_private_mode(self, context, gaps: tuple[str, ...]) -> tuple[str | None, bool]:
+        """Read private mode cleanly; returns ``(mode, True)`` or records diagnostics and returns ``(None, False)``."""
+        read_mode = getattr(self._hook.core, "private_mode", None)
+        if not callable(read_mode):
+            return None, True
+        try:
+            mode = read_mode(context)
+            return (mode if isinstance(mode, str) else None), True
+        except TimeoutError:
+            self._hook.diagnostics.recall_error_detail = "TimeoutError"
+            self._hook.note("deadline_exceeded", gaps=gaps)
+            return None, False
+        except (ContractError, sqlite3.Error, OSError, RuntimeError) as exc:
+            code = getattr(exc, "code", None)
+            self._hook.diagnostics.recall_error_detail = error_detail(
+                f"{type(exc).__name__}:{code}" if isinstance(code, str) else type(exc).__name__
+            )
+            self._hook.note("deadline_exceeded" if code == "DEADLINE_EXCEEDED" else "recall_exception", gaps=gaps)
+            return None, False
 
     def answer(
         self,
@@ -592,8 +613,10 @@ class PromptRecall:
     ) -> dict[str, Any]:
         """This prompt's recall from the entry's MCP server, with its vector search warm, or the hook's own."""
         session_id = self._hook.session_of(payload)
-        read_mode = getattr(self._hook.core, "private_mode", None)
-        if context.compaction_seq is not None or (read_mode(context) if callable(read_mode) else None) == "full":
+        mode, ok = self._read_private_mode(context, gaps)
+        if not ok:
+            return {}
+        if context.compaction_seq is not None or mode == "full":
             return self.own(
                 context, prompt, request_id, current_refs, deadline, gaps, since=since, session_id=session_id
             )
@@ -916,8 +939,9 @@ class PromptRecall:
         """
         if self._fallback_cancelled() or not self._entry_available(context):
             return {}
-        read_mode = getattr(self._hook.core, "private_mode", None)
-        mode = read_mode(context) if callable(read_mode) else None
+        mode, ok = self._read_private_mode(context, gaps)
+        if not ok:
+            return {}
         notice = notice_for_mode(mode) or ""
         if mode == "full":
             return self._notice(notice)
@@ -936,12 +960,17 @@ class PromptRecall:
             if packet is None or preparation is None or self._fallback_cancelled():
                 return {}
             return self._render_packet(context, packet, preparation, (trace, deadline, notice, gaps))
-        except (ContractError, OSError, RuntimeError, sqlite3.Error) as exc:
+        except (TimeoutError, ContractError, OSError, RuntimeError, sqlite3.Error) as exc:
             code = getattr(exc, "code", None)
             self._hook.diagnostics.recall_error_detail = error_detail(
                 f"{type(exc).__name__}:{code}" if isinstance(code, str) else type(exc).__name__
             )
-            self._hook.note("recall_exception", gaps=gaps)
+            reason = (
+                "deadline_exceeded"
+                if isinstance(exc, TimeoutError) or code == "DEADLINE_EXCEEDED"
+                else "recall_exception"
+            )
+            self._hook.note(reason, gaps=gaps)
             return self._notice(notice) if notice else {}
 
     def _render_packet(self, context, packet, preparation, state) -> dict[str, Any]:

@@ -112,6 +112,7 @@ def _request(body: bytes) -> dict[str, Any]:
     if route and (
         set(route) != {"home", "host"}
         or type(route["home"]) is not str
+        or "\x00" in route["home"]
         or not Path(route["home"]).is_absolute()
         or route["host"] not in RESIDENT_DEFAULT_MINUTES
     ):

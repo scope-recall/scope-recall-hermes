@@ -286,11 +286,16 @@ class HookEvents:
             return {}
         try:
             mode = read_mode(context) if callable(read_mode) else None
-        except (ContractError, sqlite3.Error, OSError) as exc:
+        except (TimeoutError, ContractError, sqlite3.Error, OSError) as exc:
             # Capture already has its own outcome. An unreadable privacy state cannot start recall.
             code = exc.code if isinstance(exc, ContractError) else type(exc).__name__
             self._hook.diagnostics.recall_error_detail = code
-            self._hook.note("deadline_exceeded" if code == "DEADLINE_EXCEEDED" else "recall_exception")
+            reason = (
+                "deadline_exceeded"
+                if isinstance(exc, TimeoutError) or code == "DEADLINE_EXCEEDED"
+                else "recall_exception"
+            )
+            self._hook.note(reason)
             return {}
         vectors = (
             (

@@ -748,9 +748,9 @@ def test_attach_preceding_context_respects_excluded_keys_time_filter_and_assista
 
     # Non-assistant question skips unreviewed assistant_visible turn and checks direct user turn instead.
     fake_tx = SimpleNamespace(
-        source=lambda _r, _v: SimpleNamespace(event={"source_principal": None}),
+        source=lambda _r, _v: SimpleNamespace(event={"source_principal": None}, suppressed=False),
         remembered=lambda _k, fn: fn(),
-        _check=lambda: None,
+        _check=lambda: SimpleNamespace(execute=lambda *_a: SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)),
         claims=SimpleNamespace(version=lambda _r, _v: None),
         blocks=SimpleNamespace(is_blocked=lambda *_a: False),
         object_visible=lambda *_a, **_kw: True,

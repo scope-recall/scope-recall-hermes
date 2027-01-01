@@ -90,8 +90,10 @@ def hold_for_private_mode(
         )
 
 
-def hold_for_entry_state(storage, clock, context, item, *, started, budget):
-    """Keep paused-entry work pending without spending a model attempt."""
+def hold_for_entry_state(
+    storage, clock, context, item, *, started, budget, error_code: str = "entry_paused", seconds: float = 60
+):
+    """Keep held work pending without spending a model attempt."""
     if budget_left(started, clock, budget) <= 0:
         return deadline_result(storage, context, item)
     with storage.write(context, remaining_seconds=max(0.001, budget_left(started, clock, budget))) as tx:
@@ -99,8 +101,8 @@ def hold_for_entry_state(storage, clock, context, item, *, started, budget):
         if not tx.work._verify_lease(*item.lease, now=now):
             return stale_result(tx, item)
         return work_result(
-            tx.work.defer_without_attempt(*item.lease, now=now, error_code="entry_paused", seconds=60),
-            error_code="entry_paused",
+            tx.work.defer_without_attempt(*item.lease, now=now, error_code=error_code, seconds=seconds),
+            error_code=error_code,
         )
 
 
@@ -411,7 +413,7 @@ def record_error_detail(
     stage: str,
     code: str,
     field: str | None = None,
-    retain: bool = False,
+    retain: bool = True,
 ) -> None:
     """Insert error metadata within the caller's transaction without committing it.
 

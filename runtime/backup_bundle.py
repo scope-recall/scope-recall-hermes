@@ -366,53 +366,48 @@ def _stage_resources(
         raise BackupBundleError(str(exc)) from exc
 
 
-def _assemble_bundle(
+def _stage_bundle(
     data_directory: Path,
-    output_path: Path,
+    stage_dir: Path,
     binding: InstanceBinding,
     with_vectors: bool,
     timestamp: str,
     client_configs: tuple[Path, ...],
 ) -> dict[str, Any]:
-    """Stage the store and write the zip. The caller holds the store lock."""
+    """Snapshot the store into ``stage_dir`` while the caller holds ``exclusive_store``."""
     entries = _discover_included_entries(data_directory, binding)
     reject_credential_overlap(data_directory, entries, client_configs, with_vectors=with_vectors)
     manifest_files: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="sr-bundle-") as tmpdir_raw:
-        stage_dir = Path(tmpdir_raw) / "staged"
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        _stage_database(data_directory, stage_dir, manifest_files)
-        redacted = _stage_named_configs(data_directory, stage_dir, manifest_files)
-        if binding.installation_kind == "shared":
-            staged = json.loads((stage_dir / "configs" / "installation.json").read_text(encoding="utf-8"))
-            if staged.get("entries") != entries:
-                raise BackupBundleError("staged installation entries differ from bundle entries")
-        entry_ids = tuple(entry["entry_id"] for entry in entries) if binding.installation_kind == "shared" else ()
-        with closing(BackupPrivacy(stage_dir / "database.sqlite3", entry_ids=entry_ids)) as privacy:
-            extra_files, resources = _stage_resources(data_directory, stage_dir, privacy=privacy)
-            manifest_files.extend(extra_files)
-            redacted += stage_entry_resources(
-                data_directory, entries, stage_dir, manifest_files, resources, _stage_one_config, privacy
-            )
-            client_redacted, spool_redacted, spool_omitted = stage_remote_clients(
-                client_configs, stage_dir, manifest_files, resources, _stage_one_config, privacy
-            )
-        redacted += client_redacted
-        _stage_tree(stage_dir, data_directory / "retained", "retained", manifest_files)
-        if with_vectors:
-            _stage_tree(stage_dir, data_directory / "vectors", "vectors", manifest_files)
-        manifest_content = _manifest_document(
-            timestamp=timestamp,
-            binding=binding,
-            with_vectors=with_vectors,
-            entries=entries,
-            redacted=redacted,
-            spool_counts=(spool_redacted, spool_omitted),
-            manifest_files=manifest_files,
-            resources=resources,
+    _stage_database(data_directory, stage_dir, manifest_files)
+    redacted = _stage_named_configs(data_directory, stage_dir, manifest_files)
+    if binding.installation_kind == "shared":
+        staged = json.loads((stage_dir / "configs" / "installation.json").read_text(encoding="utf-8"))
+        if staged.get("entries") != entries:
+            raise BackupBundleError("staged installation entries differ from bundle entries")
+    entry_ids = tuple(entry["entry_id"] for entry in entries) if binding.installation_kind == "shared" else ()
+    with closing(BackupPrivacy(stage_dir / "database.sqlite3", entry_ids=entry_ids)) as privacy:
+        extra_files, resources = _stage_resources(data_directory, stage_dir, privacy=privacy)
+        manifest_files.extend(extra_files)
+        redacted += stage_entry_resources(
+            data_directory, entries, stage_dir, manifest_files, resources, _stage_one_config, privacy
         )
-        _write_archive(stage_dir, output_path, manifest_content)
-    return manifest_content
+        client_redacted, spool_redacted, spool_omitted = stage_remote_clients(
+            client_configs, stage_dir, manifest_files, resources, _stage_one_config, privacy
+        )
+    redacted += client_redacted
+    _stage_tree(stage_dir, data_directory / "retained", "retained", manifest_files)
+    if with_vectors:
+        _stage_tree(stage_dir, data_directory / "vectors", "vectors", manifest_files)
+    return _manifest_document(
+        timestamp=timestamp,
+        binding=binding,
+        with_vectors=with_vectors,
+        entries=entries,
+        redacted=redacted,
+        spool_counts=(spool_redacted, spool_omitted),
+        manifest_files=manifest_files,
+        resources=resources,
+    )
 
 
 def _created_receipt(
@@ -447,9 +442,9 @@ def create_backup_bundle(
 ) -> dict[str, Any]:
     """Create a backup bundle for an instance.
 
-    Holds the store lock while the database, kept captures, retained files and
-    the auxiliary budget ledger are snapshotted. The budget ledger is read with
-    the SQLite backup API.
+    Holds ``exclusive_store`` only while the database, kept captures, retained
+    files and auxiliary budget ledger are snapshotted into staging, releasing
+    the store writer lease before archive compression and destination copy.
     """
     try:
         with backup_deadline(deadline):
@@ -457,13 +452,17 @@ def create_backup_bundle(
             timestamp = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
             with (
                 advisory_file_lock(data_directory / "commands.lock", timeout_seconds=0),
-                exclusive_store(data_directory, busy=_bundle_busy),
+                tempfile.TemporaryDirectory(prefix="sr-bundle-") as tmpdir_raw,
             ):
-                mirror_dir = _ensure_backup_mirror(data_directory, output_path)
-                client_configs = client_configs or configured_client_paths(data_directory)
-                manifest_content = _assemble_bundle(
-                    data_directory, output_path, binding, with_vectors, timestamp, client_configs
-                )
+                stage_dir = Path(tmpdir_raw) / "staged"
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                with exclusive_store(data_directory, busy=_bundle_busy):
+                    mirror_dir = _ensure_backup_mirror(data_directory, output_path)
+                    client_configs = client_configs or configured_client_paths(data_directory)
+                    manifest_content = _stage_bundle(
+                        data_directory, stage_dir, binding, with_vectors, timestamp, client_configs
+                    )
+                _write_archive(stage_dir, output_path, manifest_content)
     except BackupError as exc:
         raise BackupBundleError(str(exc)) from exc
     return _created_receipt(output_path, timestamp, manifest_content, with_vectors, mirror_dir)

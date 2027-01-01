@@ -641,6 +641,68 @@ class RuntimeInstance:
             self.background_gaps = (*self.background_gaps, *self.auxiliary.credential_gaps)
         return frozenset(self.provider_holds) | missing
 
+    def _reserve_for_queue(
+        self,
+        *,
+        deadline: float,
+        purge_only: bool,
+        model: Any,
+        candidate: Any,
+        embeds: bool,
+        held_work_types: frozenset[str],
+    ) -> float:
+        """Reserve a runnable claim window so pre-queue upkeep cannot starve ready work."""
+        from ..core import private as _private
+        from ..core.worker_outcomes import FINALIZE_MARGIN_SECONDS as WORKER_FINALIZE_MARGIN
+
+        if purge_only:
+            return 0.0
+        model_limit = (
+            self.config.request_seconds
+            if self.config.model_request_seconds is None
+            else self.config.model_request_seconds
+        )
+        has_judge = callable(getattr(model, "judge", None))
+        summary_on = summary_budget_enabled(self.config.auxiliary)
+        consolidate_ok = "consolidate" not in held_work_types
+        model_proj_enabled = model is not None and consolidate_ok and has_judge and summary_on
+        skip_proj = frozenset(
+            name
+            for name, enabled in (
+                ("summary", has_judge and summary_on and consolidate_ok),
+                ("reflection", has_judge and summary_on and consolidate_ok),
+                ("entity", model is not None and consolidate_ok),
+            )
+            if not enabled
+        )
+        runnable_reserves: dict[str, float] = {}
+        if model is not None and consolidate_ok:
+            runnable_reserves["consolidate"] = model_limit + WORKER_FINALIZE_MARGIN + 1.0
+        if candidate is not None and "evaluate_candidate" not in held_work_types:
+            runnable_reserves["evaluate_candidate"] = model_limit + WORKER_FINALIZE_MARGIN + 1.0
+        if embeds and "embed" not in held_work_types:
+            runnable_reserves["embed"] = self.config.request_seconds + WORKER_FINALIZE_MARGIN + 1.0
+        if model_proj_enabled and "rebuild_projection" not in held_work_types:
+            runnable_reserves["rebuild_projection"] = model_limit + WORKER_FINALIZE_MARGIN + 1.0
+        now_left = max(0.0, deadline - time.monotonic())
+        if not runnable_reserves or now_left <= 0.5:
+            return 0.0
+        try:
+            now_iso = self.core.clock.utc_now()
+            with self.core.storage.read(self.config.context(), remaining_seconds=min(0.5, now_left)) as tx:
+                intervals = _private.active_intervals(tx, now_iso)
+                if _private.source_blocked(intervals, None):
+                    return 0.0
+                ready_types = tx.work.ready_work_types(
+                    now=now_iso,
+                    kinds=frozenset(runnable_reserves),
+                    skip_projections=skip_proj,
+                )
+                fitting = [runnable_reserves[wt] for wt in ready_types if runnable_reserves[wt] <= now_left]
+                return max(fitting) if fitting else 0.0
+        except (ContractError, TimeoutError, sqlite3.Error):
+            return 0.0
+
     def drain(
         self,
         *,
@@ -656,7 +718,7 @@ class RuntimeInstance:
         strict_float("remaining_seconds", budget, minimum=0.001, maximum=self.config.drain_seconds)
         deadline = time.monotonic() + budget
         self.backup_upkeep = mirror_if_due(self.core.storage, self.config, available_seconds=budget)
-        ingress_gaps = self._replay_ingress(budget)
+        ingress_gaps = self._replay_ingress(budget, deadline=deadline)
         vector_gaps = self._open_vector_for_drain(deadline, budget)
         self.background_gaps = (*ingress_gaps, *vector_gaps)
         vector_unavailable = any(not gap.startswith("vector_import_pending:") for gap in vector_gaps)
@@ -669,15 +731,26 @@ class RuntimeInstance:
         )
         default_embed = self._default_embed if writable_vector is not None else None
         default_purge = self._default_purge if writable_vector is not None else None
-        # Upkeep comes before the queue, not after it: on a busy instance the
-        # budget is gone by the time the queue drains, so upkeep at the end is
-        # upkeep that only ever runs when it is not needed.
+        from ..core.claim_normalization import using_owner_proof
+        from ..core.worker import WorkerConfig, drain_worker  # only a process that drains loads the worker
+
+        model, candidate = self._consolidation_ports(consolidation)
+        held_work_types = self._held_work_types(purge_only, consolidation=consolidation)
+        embeds = not vector_gaps and (embed if embed is not None else default_embed) is not None
+        reserve_for_queue = self._reserve_for_queue(
+            deadline=deadline,
+            purge_only=purge_only,
+            model=model,
+            candidate=candidate,
+            embeds=embeds,
+            held_work_types=held_work_types,
+        )
         self.vector_retention = expire_if_due(
             writable_vector,
             self.config,
             self.core.storage,
             self.config.context(),
-            available_seconds=max(0.0, deadline - time.monotonic()),
+            available_seconds=max(0.0, deadline - time.monotonic() - reserve_for_queue),
         )
         # A store this pass could not open says nothing about its index; a look now would be recorded as a
         # failure and put off the build for hours.
@@ -687,7 +760,7 @@ class RuntimeInstance:
             else index_if_due(
                 writable_vector,
                 self.config.vector,
-                available_seconds=max(0.0, deadline - time.monotonic()),
+                available_seconds=max(0.0, deadline - time.monotonic() - reserve_for_queue),
             )
         )
         if (self.backup_upkeep or {}).get("outcome") == "failed":
@@ -695,11 +768,6 @@ class RuntimeInstance:
                 *self.background_gaps,
                 f"deletion_mirror_failed:{(self.backup_upkeep or {}).get('error', 'unknown')}",
             )
-        from ..core.claim_normalization import using_owner_proof
-        from ..core.worker import WorkerConfig, drain_worker  # only a process that drains loads the worker
-
-        model, candidate = self._consolidation_ports(consolidation)
-        held_work_types = self._held_work_types(purge_only, consolidation=consolidation)
         # An import's history in a person's roles gets the embedding its source store never queued, a page a pass
         # and only while the queue is shallow (``core.index_rebuild.queue_import_embeddings``).  Embeddings are
         # claimed before candidate evaluations, so while one is ready that this pass would claim, no more than half
@@ -710,10 +778,9 @@ class RuntimeInstance:
             frozenset() if purge_only or candidate is None else frozenset({"evaluate_candidate"}) - held_work_types
         )
         page = self.config.max_items if max_items is None else max_items
-        embeds = not vector_gaps and (embed if embed is not None else default_embed) is not None
         self.embed_backfill = (
             None
-            if not embeds
+            if not embeds or (deadline - time.monotonic()) <= reserve_for_queue
             else backfill_if_due(
                 self.core.storage,
                 self.config.context(),
@@ -727,7 +794,7 @@ class RuntimeInstance:
         respace_allowed = (embed if embed is not None else default_embed) is not None and not vector_unavailable
         self.embed_respace = (
             None
-            if not respace_allowed or purge_only
+            if not respace_allowed or purge_only or (deadline - time.monotonic()) <= reserve_for_queue
             else respace_if_due(
                 self.core.storage,
                 self.config.context(),
@@ -777,20 +844,44 @@ class RuntimeInstance:
                 purge=_BoundedPurge(effective_purge, limit) if effective_purge is not None else None,
             )
 
-    def _replay_ingress(self, budget: float) -> tuple[str, ...]:
+    def _replay_ingress(self, budget: float, *, deadline: float | None = None) -> tuple[str, ...]:
         """Persist captured inbox payloads.  Ingress never spends the model-work budget."""
         # On first use: the worker and the wake start without the inbox's replay.
         from ..core.capture_inbox import INGRESS_PENDING_GAP, replay_inbox, resolve_conflicted_ingress
+        from ..core.worker_outcomes import FINALIZE_MARGIN_SECONDS
 
         self.ingress_receipts = ()
         try:
             context = self.config.context()
             if self._ingress_authorizer is None:
                 return self._unauthorized_ingress_gaps(context, budget)
-            options = dict(
+            req_s = float(getattr(self.config, "request_seconds", 0.0) or 0.0)
+            model_s = getattr(self.config, "model_request_seconds", None)
+            min_queue_reserve = max(req_s, float(model_s) if model_s is not None else req_s) + FINALIZE_MARGIN_SECONDS
+            now_left = budget if deadline is None else max(0.0, deadline - time.monotonic())
+            slack = max(0.0, now_left - min_queue_reserve)
+            wide = slack >= 8.0 and budget >= 15.0
+            common = dict(
                 authorize=self._ingress_authorizer,
                 admission_policy=self.core.config.admission_policy,
-                remaining_seconds=min(2.0, budget / 4),
+            )
+            passes = (
+                (
+                    replay_inbox,
+                    dict(
+                        common,
+                        limit=32 if wide else 8,
+                        remaining_seconds=min(12.0, budget / 5, slack * 0.6) if wide else min(2.0, budget / 4),
+                    ),
+                ),
+                (
+                    resolve_conflicted_ingress,
+                    dict(
+                        common,
+                        limit=16 if wide else 8,
+                        remaining_seconds=min(4.0, budget / 8, slack * 0.2) if wide else min(2.0, budget / 4),
+                    ),
+                ),
             )
         except (ContractError, OSError, RuntimeError, ValueError):
             return (INGRESS_PENDING_GAP,)
@@ -799,7 +890,7 @@ class RuntimeInstance:
         # it stays in the inbox forever, captured but never stored.  Each runs
         # whatever the other met: one that raised would skip the other.
         pending = False
-        for replay in (replay_inbox, resolve_conflicted_ingress):
+        for replay, options in passes:
             try:
                 self.ingress_receipts += tuple(replay(self.core.storage, self.core.clock, context, **options))
             except (ContractError, OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -871,7 +962,7 @@ class RuntimeInstance:
                         for _ in range(32):
                             importer = import_legacy(visible=partial(visible_in_truth, truth))
                             if (
-                                importer["outcome"] in {"complete", "unreadable", "held"}
+                                importer["outcome"] in {"complete", "unreadable", "held", "yielded"}
                                 or time.monotonic() >= vector_deadline - 1
                             ):
                                 break

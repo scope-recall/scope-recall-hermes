@@ -26,10 +26,20 @@
         "current",
         "history",
         "as_of",
-        "method"
+        "method",
+        "overview"
       ]
     },
     "as_of": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Required by mode='as_of'; when supplied in other modes, bounds knowledge/occurrence time and must satisfy since <= as_of."
+    },
+    "since": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "until": {
       "type": "string",
       "format": "date-time"
     },

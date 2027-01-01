@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -69,6 +70,7 @@ class Transaction:
         self.__connection = connection
         self.context = context
         self.__writable = writable
+        self.__thread_id = threading.get_ident()
         self.__active = True
         self.__poisoned = False
         self.__savepoint_sequence = 0
@@ -82,6 +84,20 @@ class Transaction:
         # Release diagnostics are semantic state, independent of the bounded
         # read memo: disabling or filling that cache must not erase omissions.
         self.withheld_evidence: set[tuple[str, int]] = set()
+        self.__post_commit: list[Callable[[], None]] = []
+
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        """Schedule an irreversible external cleanup to run only after this write transaction commits."""
+        self._check(write=True)
+        root = self
+        while root.__parent is not None:
+            root = root.__parent
+        root.__post_commit.append(callback)
+
+    def _take_post_commit(self) -> tuple[Callable[[], None], ...]:
+        callbacks = tuple(self.__post_commit)
+        self.__post_commit.clear()
+        return callbacks
 
     def with_context(self, context: TrustedContext, *, writable: bool = False) -> Transaction:
         """Borrow this transaction for an authorized partition, without widening its scopes or lifetime."""
@@ -110,6 +126,8 @@ class Transaction:
         return dict(label) if label is not None else None
 
     def _check(self, *, write: bool = False) -> sqlite3.Connection:
+        if threading.get_ident() != self.__thread_id:
+            raise ContractError("STORAGE_UNAVAILABLE", "transaction_thread")
         if self.__parent is not None:
             self.__parent._check(write=write)
         if not self.__active or self.__poisoned:
@@ -185,6 +203,10 @@ class Transaction:
     def savepoint(self) -> Iterator[Transaction]:
         """Borrow the owning transaction; only this boundary manages savepoint SQL."""
         conn = self._check(write=True)
+        root = self
+        while root.__parent is not None:
+            root = root.__parent
+        post_mark = len(root.__post_commit)
         self.__savepoint_sequence += 1
         name = f"core_{self.__savepoint_sequence}"
         active = False
@@ -195,6 +217,7 @@ class Transaction:
             conn.execute(f"RELEASE SAVEPOINT {name}")
             active = False
         except BaseException as original:
+            del root.__post_commit[post_mark:]
             if active and conn.in_transaction:
                 try:
                     conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
@@ -226,7 +249,12 @@ class Transaction:
         return identity, row[1]
 
     def status(
-        self, *, include_all_projects: bool = False, include_admission: bool = False, include_queue_age: bool = True
+        self,
+        *,
+        include_all_projects: bool = False,
+        include_admission: bool = False,
+        include_queue_age: bool = True,
+        include_source_count: bool = True,
     ) -> StoreStatus:
         conn = self._check()
         meta = conn.execute(
@@ -245,7 +273,7 @@ class Transaction:
         # pass and more the fuller the queue was -- the wrong way round for a
         # report whose job is to say the queue is deep.
         source_count = 0
-        if include_queue_age:
+        if include_queue_age and include_source_count:
             source_count = conn.execute(
                 f"SELECT count(*) FROM source_events WHERE read_blocked=0 AND scope_id IN ({marks}) {context_filter}",
                 params,

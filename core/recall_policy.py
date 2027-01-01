@@ -345,9 +345,12 @@ def claim_embedding_text(payload: dict) -> str:
     if not isinstance(payload, dict):
         raise ContractError("INPUT_INVALID", "claim_embedding_text")
     subj = str(payload.get("subject") or "").strip()
+    is_summary_subj = subj.startswith("summary:")
+    pred = str(payload.get("predicate") or "").strip()
     parts = [
-        *([] if subj.startswith(("principal:", "unresolved-source:")) else ([subj] if subj else [])),
-        *(str(payload.get(field) or "").strip() for field in ("predicate", "value_text")),
+        *([] if subj.startswith(("principal:", "unresolved-source:", "summary:")) else ([subj] if subj else [])),
+        *([] if (is_summary_subj and pred == "summary") else ([pred] if pred else [])),
+        str(payload.get("value_text") or "").strip(),
     ]
     if payload.get("kind") == "procedure" and not str(payload.get("value_text") or "").strip():
         proc = payload.get("procedure")
@@ -657,15 +660,22 @@ def parse_time(value: str) -> datetime:
 
 
 def in_time_window(value: str | None, context: SearchContext) -> bool:
-    """Check source/object time against one fixed query clock."""
+    """Check source/object time against one fixed query clock and optional request range."""
 
     if value is None:
-        return context.mode not in {"current", "as_of"}
-    stamp = parse_time(value)
+        return context.mode not in {"current", "as_of"} and context.since is None and context.until is None
+    try:
+        stamp = parse_time(value)
+    except ContractError:
+        return False
     now = parse_time(context.now)
     if stamp > now:
         return False
     if context.as_of is not None and stamp > parse_time(context.as_of):
+        return False
+    if context.since is not None and stamp < parse_time(context.since):
+        return False
+    if context.until is not None and stamp > parse_time(context.until):
         return False
     return True
 
