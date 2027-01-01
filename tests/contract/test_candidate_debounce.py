@@ -822,6 +822,7 @@ def test_indexed_settling_scan_streams_ordered_candidates_without_history_preloa
         "FROM candidate_evaluations" in statement
         and "rule_version=?" in statement
         and "candidate_ref=?" not in statement
+        and "ue.candidate_ref=l.candidate_ref" not in statement
         for statement in normalized
     )
     assert not any("CROSS JOIN candidate_evidence" in statement for statement in normalized)

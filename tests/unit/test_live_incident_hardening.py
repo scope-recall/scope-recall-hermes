@@ -1475,3 +1475,99 @@ def test_runtime_replay_ingress_widens_page_on_full_worker_budget(monkeypatch) -
     inst.config = SimpleNamespace(context=lambda: "ctx", request_seconds=30.0, model_request_seconds=None)
     assert RuntimeInstance._replay_ingress(inst, 4.0) == ()
     assert recorded == [("replay", 8, 1.0), ("conflict", 8, 1.0)]
+
+
+def test_record_unanswerable_replaces_superseded_synchronous_rejections(tmp_path: Path) -> None:
+    """_record_unanswerable keeps one sync rejection via the candidate index without scanning UNIQUE(work_id)."""
+    from scope_recall.core.candidate_lifecycle import RULE_VERSION
+    from scope_recall.core.candidate_tables import SYNCHRONOUS_UNANSWERABLE_REASONS_SQL
+
+    with _open_core(tmp_path / "unanswerable_prune") as (core, ctx, _binding_obj):
+        ev1 = core.record_event(
+            ctx,
+            source_event(content="seed note", source_event_key="u1", occurred_at="2026-12-30T01:00:00+00:00"),
+            scope_id="TEST-scope",
+        )
+        s1_ref = ev1.event_refs[0].ref
+        c_ref = _seed_candidate(
+            core,
+            ctx,
+            "sync_prune",
+            (s1_ref, 1, "seed note"),
+            {
+                "reason": "repeat_without_restatement",
+                "last_ev": "2026-12-30T01:00:00Z",
+                "last_eval": "2026-12-30T01:00:00Z",
+                "updated": "2026-12-30T01:00:00Z",
+            },
+        )
+        with core.storage.write(ctx) as tx:
+            conn = tx._check(write=True)
+            # Verify the live DELETE plan hits (candidate_ref, candidate_revision), NEVER UNIQUE(work_id).
+            plan = [
+                row[3]
+                for row in conn.execute(
+                    f"""EXPLAIN QUERY PLAN DELETE FROM candidate_evaluations
+                        WHERE evaluation_id IN (
+                            SELECT ce.evaluation_id FROM candidate_evaluations ce
+                            WHERE ce.candidate_ref=? AND ce.candidate_revision=? AND ce.evaluation_id<?
+                              AND +ce.state='waiting_evidence' AND +ce.work_id IS NULL
+                              AND ce.model_attempted_at IS NULL AND ce.result_digest IS NULL
+                              AND ce.reason IN ({SYNCHRONOUS_UNANSWERABLE_REASONS_SQL})
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM work_items w
+                                  WHERE w.work_type='evaluate_candidate'
+                                    AND w.subject_ref='candidate:'||ce.candidate_ref
+                                    AND w.subject_revision=ce.evaluation_id
+                              )
+                            LIMIT 256
+                        )""",
+                    (c_ref, 1, 999),
+                ).fetchall()
+            ]
+            assert any("(candidate_ref=? AND candidate_revision=?)" in step for step in plan), plan
+            assert not any("(work_id=?" in step or "candidate_evaluation_state" in step for step in plan), plan
+
+            # Plant a model-attempted row and a work-linked synchronous row; neither may be pruned.
+            conn.execute(
+                "INSERT INTO candidate_evaluations(candidate_ref,candidate_revision,evidence_fingerprint,"
+                "evidence_refs_json,rule_version,memory_epoch,state,reason,created_at,completed_at,model_attempted_at) "
+                "VALUES (?,1,'fp-model','[]',?,0,'waiting_evidence','insufficient_evidence',"
+                "'2026-12-30T01:00:00Z','2026-12-30T01:00:00Z','2026-12-30T01:00:00Z')",
+                (c_ref, RULE_VERSION),
+            )
+            w_id = conn.execute(
+                "INSERT INTO work_items(work_type,subject_ref,subject_revision,scope_id,state,available_at) "
+                "VALUES ('evaluate_candidate',?,999,'TEST-scope','done','2026-12-30T01:00:00Z') RETURNING work_id",
+                ("candidate:" + c_ref,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO candidate_evaluations(candidate_ref,candidate_revision,evidence_fingerprint,"
+                "evidence_refs_json,rule_version,memory_epoch,state,reason,work_id,created_at,completed_at) "
+                "VALUES (?,1,'fp-work','[]',?,0,'waiting_evidence','repeat_without_restatement',?,"
+                "'2026-12-30T01:00:00Z','2026-12-30T01:00:00Z')",
+                (c_ref, RULE_VERSION, w_id),
+            )
+            cand_stub = SimpleNamespace(ref=c_ref, revision=1)
+            for idx in range(1, 6):
+                tx.candidates._record_unanswerable(
+                    cand_stub,
+                    ((s1_ref, 1),),
+                    f"fp-sync-{idx}",
+                    "repeat_without_restatement" if idx % 2 else "value_not_in_evidence",
+                    epoch=idx,
+                    now=f"2026-12-30T0{idx}:00:00Z",
+                    rule_version=RULE_VERSION,
+                )
+            rows = conn.execute(
+                "SELECT evidence_fingerprint, work_id, model_attempted_at FROM candidate_evaluations "
+                "WHERE candidate_ref=? AND candidate_revision=1 ORDER BY evaluation_id",
+                (c_ref,),
+            ).fetchall()
+            # Exactly 3 rows remain: the model-attempted row, the work-linked row, and ONLY the latest fp-sync-5!
+            assert len(rows) == 3
+            fps = [r[0] for r in rows]
+            assert "fp-model" in fps
+            assert "fp-work" in fps
+            assert "fp-sync-5" in fps
+            assert all(f"fp-sync-{i}" not in fps for i in range(1, 5))

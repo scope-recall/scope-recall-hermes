@@ -477,3 +477,271 @@ def test_orphan_cleanup_handles_only_expired_missing_dependencies(app):
             assert measured[table]["estimated_bytes"] > 0
         assert sum(measure_candidates(db, CUTOFF)[table]["rows"] for table in measured) == 0
     assert sha256(source) == checksum
+
+
+def test_superseded_synchronous_unanswerable_evaluations_pruned_safely(app):
+    """Compaction drops superseded zero-cost synchronous rejections while keeping current, model, work, and max ID."""
+    core, ctx = app
+    candidate, evidence, _, _ = _candidate(core, ctx, key="TEST-compact/sync-unanswerable")
+    source = core.storage.path
+    with closing(sqlite3.connect(source)) as db, db:
+        _finish_initial(db, candidate, reason="repeat_without_restatement")
+        db.execute("UPDATE candidate_evaluations SET model_attempted_at=? WHERE candidate_ref=?", (OLD, candidate.ref))
+        current_fp = db.execute(
+            "SELECT evidence_fingerprint FROM candidate_lifecycle WHERE candidate_ref=? AND candidate_revision=?",
+            (candidate.ref, candidate.revision),
+        ).fetchone()[0]
+        # Update the initial evaluation to a distinct fingerprint so we can plant a clean current sync rejection.
+        db.execute(
+            "UPDATE candidate_evaluations SET evidence_fingerprint='initial-model-fp' WHERE candidate_ref=?",
+            (candidate.ref,),
+        )
+        current_sync = _evaluation(
+            db, candidate, evidence, current_fp, "waiting_evidence", reason="repeat_without_restatement"
+        )
+        superseded = {
+            _evaluation(db, candidate, evidence, f"old-sync-{i}", "waiting_evidence", reason=rsn)
+            for i, rsn in enumerate(
+                (
+                    "repeat_without_restatement",
+                    "value_not_in_evidence",
+                    "no_authoritative_evidence",
+                    "no_derivation_root",
+                    "repeat_without_restatement",
+                )
+            )
+        }
+        implicit_work = _evaluation(
+            db, candidate, evidence, "old-sync-work", "waiting_evidence", reason="repeat_without_restatement"
+        )
+        db.execute(
+            """INSERT INTO work_items(work_type,subject_ref,subject_revision,scope_id,project_id,branch_id,
+                                      state,available_at)
+               VALUES ('evaluate_candidate',?,?,?,?,?,'done',?)""",
+            (
+                "candidate:" + candidate.ref,
+                implicit_work,
+                evidence.scope_id,
+                evidence.project_id,
+                evidence.branch_id,
+                OLD,
+            ),
+        )
+        recent_sync = _evaluation(
+            db, candidate, evidence, "new-sync", "waiting_evidence", reason="value_not_in_evidence"
+        )
+        db.execute(
+            "UPDATE candidate_evaluations SET created_at=?,completed_at=? WHERE evaluation_id=?",
+            (NEW, NEW, recent_sync),
+        )
+        high_watermark = _evaluation(
+            db, candidate, evidence, "max-sync", "waiting_evidence", reason="repeat_without_restatement"
+        )
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        measured = _copy(source, db)
+        ids = {row[0] for row in db.execute("SELECT evaluation_id FROM candidate_evaluations")}
+        assert ids.isdisjoint(superseded)
+        assert {current_sync, implicit_work, recent_sync, high_watermark}.issubset(ids)
+        assert measured["candidate_evaluations"]["deleted_rows"] == len(superseded)
+        # Re-measuring on the compacted copy must be idempotent for candidate_evaluations deletions.
+        assert measure_candidates(db, CUTOFF)["candidate_evaluations"]["deleted_rows"] == 0
+
+
+def test_bloated_and_archived_candidate_evidence_pruned_safely(app):
+    """Compaction trims closed archived evidence and over-cap tail rows while keeping human, resolved, and truncated."""
+    from scope_recall.core.candidate_lifecycle import MAX_CANDIDATE_EVIDENCE
+
+    core, ctx = app
+    live_cand, ev0, _, _ = _candidate(core, ctx, key="TEST-compact/bloated-ev")
+    archived_cand, ev_arch, proposal, _ = _candidate(core, ctx, key="TEST-compact/archived-ev")
+    resolved_cand, ev_res = initial(core, ctx)
+    assert resolved_cand.state == "active"
+
+    # Supersede archived_cand rev 1 -> rev 2 so rev 1 is permanently archived.
+    with core.storage.write(ctx) as tx:
+        head2 = tx.claims.append(
+            ev_arch.scope_id,
+            proposal,
+            Qualification("proposed", "inferred_suggestion", "TEST_arch_v2"),
+            previous=archived_cand,
+            recorded_at=core.clock.utc_now(),
+        )
+        tx.candidates.register(head2.ref, head2.revision, observed_at=core.clock.utc_now(), schedule_initial=False)
+
+    human_sources = [capture(core, ctx, f"TEST human priority evidence {i}") for i in range(15)]
+    asst_sources = [
+        capture(core, ctx, f"TEST assistant noise evidence {i}", origin="assistant_visible")
+        for i in range(MAX_CANDIDATE_EVIDENCE + 15)
+    ]
+    truncated_src = asst_sources[0]
+    recent_src = asst_sources[1]
+
+    source = core.storage.path
+    with closing(sqlite3.connect(source)) as db, db:
+        _finish_initial(db, live_cand, reason="repeat_without_restatement")
+        db.execute(
+            "UPDATE candidate_lifecycle SET updated_at=?,dormant_at=? WHERE candidate_ref=? AND candidate_revision=1",
+            (OLD, OLD, archived_cand.ref),
+        )
+        db.execute("UPDATE candidate_evidence SET observed_at=? WHERE candidate_ref=?", (OLD, archived_cand.ref))
+        # Seed resolved candidate evidence (must NOT be removed!).
+        db.execute(
+            """INSERT OR REPLACE INTO candidate_lifecycle(candidate_ref,candidate_revision,scope_id,project_id,
+               branch_id,processing_state,reason,rule_version,evidence_fingerprint,created_at,updated_at)
+               VALUES (?,?,?,?,?,'resolved','fact_active',?,'fp-res',?,?)""",
+            (
+                resolved_cand.ref,
+                resolved_cand.revision,
+                ev_res.scope_id,
+                ev_res.project_id,
+                ev_res.branch_id,
+                RULE_VERSION,
+                OLD,
+                OLD,
+            ),
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO candidate_evidence VALUES (?,?,?,?,?)",
+            (resolved_cand.ref, resolved_cand.revision, ev_res.ref, ev_res.revision, OLD),
+        )
+        # Seed archived rev 1 with 10 old assistant evidence rows + 1 truncated row.
+        for s in asst_sources[2:12]:
+            db.execute(
+                "INSERT OR IGNORE INTO candidate_evidence VALUES (?,?,?,?,?)",
+                (archived_cand.ref, 1, s.ref, s.revision, OLD),
+            )
+        db.execute(
+            "INSERT OR IGNORE INTO candidate_evidence VALUES (?,?,?,?,?)",
+            (archived_cand.ref, 1, truncated_src.ref, truncated_src.revision, OLD),
+        )
+        # Seed live_cand with 15 human_direct + MAX_CANDIDATE_EVIDENCE+15 assistant rows (> cap!).
+        for idx, s in enumerate(human_sources):
+            db.execute(
+                "INSERT OR IGNORE INTO candidate_evidence VALUES (?,?,?,?,?)",
+                (live_cand.ref, live_cand.revision, s.ref, s.revision, f"2026-06-01T00:00:{idx:02d}Z"),
+            )
+        for idx, s in enumerate(asst_sources):
+            obs = NEW if s.ref == recent_src.ref else f"2026-05-01T00:{idx // 60:02d}:{idx % 60:02d}Z"
+            db.execute(
+                "INSERT OR IGNORE INTO candidate_evidence VALUES (?,?,?,?,?)",
+                (live_cand.ref, live_cand.revision, s.ref, s.revision, obs),
+            )
+        db.execute(
+            "INSERT OR REPLACE INTO candidate_source_triggers VALUES (?,?,0,0,1,?)",
+            (truncated_src.ref, truncated_src.revision, OLD),
+        )
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        measured = _copy(source, db)
+        assert measured["candidate_evidence"]["rows"] > 0
+        # Archived rev 1 keeps ONLY the truncated_src row; all non-truncated rows removed.
+        arch_refs = {
+            r[0]
+            for r in db.execute(
+                "SELECT source_ref FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=1",
+                (archived_cand.ref,),
+            )
+        }
+        assert arch_refs == {truncated_src.ref}
+        # Resolved candidate evidence stays intact.
+        assert (
+            db.execute(
+                "SELECT count(*) FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=?",
+                (resolved_cand.ref, resolved_cand.revision),
+            ).fetchone()[0]
+            == 1
+        )
+        # Live candidate keeps ALL human_direct rows, truncated_src, and recent_src, trimming excess old assistant tail.
+        live_refs = {
+            r[0]
+            for r in db.execute(
+                "SELECT source_ref FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=?",
+                (live_cand.ref, live_cand.revision),
+            )
+        }
+        assert {s.ref for s in human_sources} <= live_refs
+        assert truncated_src.ref in live_refs
+        assert recent_src.ref in live_refs
+        assert len(live_refs) <= MAX_CANDIDATE_EVIDENCE + 2
+        # Fully idempotent on re-measure!
+        assert measure_candidates(db, CUTOFF)["candidate_evidence"]["rows"] == 0
+
+
+def test_superseded_unanswerable_plan_and_cross_step_count_invariance(app):
+    """Verify INTEGER PRIMARY KEY plan, cross-step _verify_count invariance, and read_blocked priority."""
+    from scope_recall.core.candidate_lifecycle import MAX_CANDIDATE_EVIDENCE
+
+    core, ctx = app
+    with core.storage.read(ctx) as tx:
+        db = tx._check()
+        plan = [
+            row[3]
+            for row in db.execute(
+                "EXPLAIN QUERY PLAN " + compact_candidates._SUPERSEDED_UNANSWERABLE,
+                {"cutoff": CUTOFF},
+            ).fetchall()
+        ]
+    assert any("USING INTEGER PRIMARY KEY" in step for step in plan), plan
+    assert not any("(work_id=?" in step or "candidate_evaluation_state" in step for step in plan), plan
+
+    # P1-1: quiet candidate with a superseded completed_at IS NULL sync rejection must keep _DORMANT invariant.
+    quiet_cand, ev_q, _, _ = _candidate(core, ctx, key="TEST-compact/null-completed")
+    # P2-1: bloated candidate with > cap read_blocked human_direct rows + live assistant rows keeps live rows first!
+    blocked_cand, _ev_b, _, _ = _candidate(core, ctx, key="TEST-compact/read-blocked-order")
+    blocked_humans = [capture(core, ctx, f"TEST deleted human {i}") for i in range(MAX_CANDIDATE_EVIDENCE + 4)]
+    live_assts = [capture(core, ctx, f"TEST live asst {i}", origin="assistant_visible") for i in range(4)]
+
+    source = core.storage.path
+    with closing(sqlite3.connect(source)) as db, db:
+        _finish_initial(db, quiet_cand)
+        db.execute(
+            "DELETE FROM candidate_evidence WHERE candidate_ref=? AND source_ref<>?",
+            (quiet_cand.ref, ev_q.ref),
+        )
+        db.execute("UPDATE candidate_evaluations SET model_attempted_at=? WHERE candidate_ref=?", (OLD, quiet_cand.ref))
+        null_completed_id = _evaluation(
+            db, quiet_cand, ev_q, "null-completed-sync", "waiting_evidence", reason="repeat_without_restatement"
+        )
+        db.execute("UPDATE candidate_evaluations SET completed_at=NULL WHERE evaluation_id=?", (null_completed_id,))
+
+        _finish_initial(db, blocked_cand)
+        for idx, s in enumerate(blocked_humans):
+            db.execute("UPDATE source_events SET read_blocked=1 WHERE event_id=?", (s.ref,))
+            db.execute(
+                "INSERT OR IGNORE INTO candidate_evidence VALUES (?,?,?,?,?)",
+                (
+                    blocked_cand.ref,
+                    blocked_cand.revision,
+                    s.ref,
+                    s.revision,
+                    f"2026-06-02T00:{idx // 60:02d}:{idx % 60:02d}Z",
+                ),
+            )
+        for idx, s in enumerate(live_assts):
+            db.execute(
+                "INSERT OR IGNORE INTO candidate_evidence VALUES (?,?,?,?,?)",
+                (blocked_cand.ref, blocked_cand.revision, s.ref, s.revision, f"2026-05-01T00:00:{idx:02d}Z"),
+            )
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        _copy(source, db)
+        # completed_at IS NULL sync row was NOT deleted (so _QUIET/_DORMANT stayed invariant).
+        assert (
+            db.execute("SELECT 1 FROM candidate_evaluations WHERE evaluation_id=?", (null_completed_id,)).fetchone()
+            is not None
+        )
+        assert _state(db, quiet_cand)[0] == "waiting_evidence"
+        # All 4 live assistant rows survived ahead of the permanently read_blocked human rows!
+        kept_refs = {
+            r[0]
+            for r in db.execute(
+                "SELECT source_ref FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=?",
+                (blocked_cand.ref, blocked_cand.revision),
+            )
+        }
+        assert {s.ref for s in live_assts} <= kept_refs
+        assert len(kept_refs) == MAX_CANDIDATE_EVIDENCE
+        assert (
+            sum(measure_candidates(db, CUTOFF)[t]["rows"] for t in ("candidate_evaluations", "candidate_evidence")) == 0
+        )

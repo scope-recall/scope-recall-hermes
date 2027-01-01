@@ -27,6 +27,7 @@ from .candidate_tables import (
     ECHO_ORIGINS,
     EFFECTIVE_ORIGIN_SQL,
     EMPTY_FINGERPRINT,
+    SYNCHRONOUS_UNANSWERABLE_REASONS_SQL,
     UNRESOLVED_SUBJECT_REASON,
     CandidateTables,
     auto_evaluable_sql,
@@ -230,8 +231,9 @@ class CandidateIntake(CandidateTables):
             LEFT JOIN source_events s
               ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
             WHERE e.candidate_ref=? AND e.candidate_revision=?
-            ORDER BY ({EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
-                     (s.event_id IS NOT NULL AND s.read_blocked=0 AND s.suppressed=0) DESC,
+            ORDER BY (s.event_id IS NOT NULL AND s.read_blocked=0) DESC,
+                     ({EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
+                     (s.event_id IS NOT NULL AND s.suppressed=0) DESC,
                      e.observed_at DESC,e.source_ref,e.source_revision DESC
             LIMIT ?""",
             (ref, revision, MAX_CANDIDATE_EVIDENCE),
@@ -657,6 +659,29 @@ class CandidateIntake(CandidateTables):
         )
         if inserted.rowcount != 1:
             return
+        new_id = int(inserted.lastrowid)
+        # Replace older zero-cost synchronous rejections for this revision so noisy waiting candidates do not
+        # accumulate unbounded evaluation history; real model attempts and work-linked rows remain untouched.
+        # Unary '+' prevents SQLite from scanning the global UNIQUE(work_id) or candidate_evaluation_state
+        # index when sqlite_stat1 is absent, and LIMIT 256 bounds legacy backlog cleanup per writer lease.
+        conn.execute(
+            f"""DELETE FROM candidate_evaluations
+                WHERE evaluation_id IN (
+                    SELECT ce.evaluation_id FROM candidate_evaluations ce
+                    WHERE ce.candidate_ref=? AND ce.candidate_revision=? AND ce.evaluation_id<?
+                      AND +ce.state='waiting_evidence' AND +ce.work_id IS NULL
+                      AND ce.model_attempted_at IS NULL AND ce.result_digest IS NULL
+                      AND ce.reason IN ({SYNCHRONOUS_UNANSWERABLE_REASONS_SQL})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM work_items w
+                          WHERE w.work_type='evaluate_candidate'
+                            AND w.subject_ref='candidate:'||ce.candidate_ref
+                            AND w.subject_revision=ce.evaluation_id
+                      )
+                    LIMIT 256
+                )""",
+            (candidate.ref, candidate.revision, new_id),
+        )
         queued = conn.execute(
             "SELECT 1 FROM candidate_evaluations WHERE candidate_ref=? AND candidate_revision=? AND state='queued'",
             (candidate.ref, candidate.revision),

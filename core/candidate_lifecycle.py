@@ -22,8 +22,8 @@ RULE_VERSION = "r1-candidate-v1"
 SOURCE_MATCH_LIMIT = 16
 PROCESS_BATCH_LIMIT = 8
 DORMANCY_DAYS = 30
-MAX_CANDIDATE_EVIDENCE = 256
-MAX_NON_FIRST_HAND_EVIDENCE = 64
+MAX_CANDIDATE_EVIDENCE = 64
+MAX_NON_FIRST_HAND_EVIDENCE = 32
 #: The words a proposal names its own speaker with.
 SELF_SUBJECTS = frozenset({"user", "current_user", "用户", "当前用户", "我", "本人", "我自己", "i", "me", "myself"})
 

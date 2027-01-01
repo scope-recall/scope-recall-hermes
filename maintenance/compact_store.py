@@ -174,6 +174,7 @@ def _read_offline_store(source: Path):
             # The native pager lock excludes independent SQLite readers and
             # writers. This handle can read without opening source journals.
             with closing(connect_readonly_sqlite(source, immutable=True, row_factory=None)) as reader:
+                reader.execute("PRAGMA cache_size=-131072")
                 _verify_schema(reader)
                 yield reader, before, source_digest, publish
 
@@ -227,9 +228,9 @@ def _trim_and_vacuum(conn: sqlite3.Connection, params: dict, measured: dict) -> 
     if conn.execute("PRAGMA journal_mode=OFF").fetchone()[0] != "off":
         raise BackupError("unable to disable journaling on the staging copy")
     conn.execute("PRAGMA temp_store=MEMORY")
-    # Rebuilding postings touches the reverse index in scattered page order.
-    # Give this disposable connection up to 64 MiB of cache without changing the source.
-    conn.execute("PRAGMA cache_size=-65536")
+    # Rebuilding postings and trimming multi-million-row candidate tables touches scattered pages.
+    # Give this disposable connection up to 128 MiB of cache without changing the source.
+    conn.execute("PRAGMA cache_size=-131072")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.set_authorizer(_trim_authorizer)
     try:

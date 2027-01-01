@@ -1236,21 +1236,29 @@ def test_candidate_evidence_sliding_cap_and_dormant_prune_retention(tmp_path):
             "evidence_spans": [{"source_ref": seed_ref, "source_revision": 1, "quote": seed_ev["content"]}],
         },
     )
+    from scope_recall.core.candidate_lifecycle import MAX_CANDIDATE_EVIDENCE, MAX_NON_FIRST_HAND_EVIDENCE
+
     assert cand.state == "proposed"
     with core.storage.write(ctx) as tx:
         conn = tx._check(write=True)
         _seed_dead_candidate_evidence(
-            conn, seed_ref, cand, prefix="dead", count=255, observed_at="2026-11-01T00:00:00Z"
+            conn,
+            seed_ref,
+            cand,
+            prefix="dead",
+            count=MAX_CANDIDATE_EVIDENCE - 1,
+            observed_at="2026-11-01T00:00:00Z",
         )
         assert (
             conn.execute(
                 "SELECT count(*) FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=?",
                 (cand.ref, cand.revision),
             ).fetchone()[0]
-            == 256
+            == MAX_CANDIDATE_EVIDENCE
         )
 
-    # Non-first-hand source stays hard-capped at OFFSET 63.
+    # Non-first-hand source stays hard-capped at MAX_NON_FIRST_HAND_EVIDENCE.
+    assert MAX_CANDIDATE_EVIDENCE > MAX_NON_FIRST_HAND_EVIDENCE
     asst_ev = source_event(
         source_event_key="cand-asst",
         origin="assistant_visible",
@@ -1264,7 +1272,7 @@ def test_candidate_evidence_sliding_cap_and_dormant_prune_retention(tmp_path):
     with core.storage.write(ctx) as tx:
         assert tx.candidates.observe_source(asst_ref, 1, observed_at="2026-12-05T10:00:00Z").matched == 0
 
-    # First-hand human confirmation matches, slides out a dead row, stays <= 256, and wakes the candidate.
+    # First-hand human confirmation matches, slides out a dead row, stays <= cap, and wakes the candidate.
     user_ev = source_event(
         source_event_key="cand-user",
         origin="human_direct",
@@ -1290,11 +1298,11 @@ def test_candidate_evidence_sliding_cap_and_dormant_prune_retention(tmp_path):
             (cand.ref, cand.revision),
         ).fetchone()
     assert user_trig.matched == 1
-    assert count == 256
+    assert count == MAX_CANDIDATE_EVIDENCE
     assert present is not None
     assert tuple(state_row) == ("pending_evaluation", "new_evidence")
 
-    # Dormant-no-evidence candidates retain 256 rows (not 32) under upgrade_1137 pruning.
+    # Dormant-no-evidence candidates retain MAX_CANDIDATE_EVIDENCE rows (not 32) under upgrade_1137 pruning.
     with core.storage.write(ctx) as tx:
         conn = tx._check(write=True)
         conn.execute(
@@ -1310,7 +1318,7 @@ def test_candidate_evidence_sliding_cap_and_dormant_prune_retention(tmp_path):
             "SELECT count(*) FROM candidate_evidence WHERE candidate_ref=? AND candidate_revision=?",
             (cand.ref, cand.revision),
         ).fetchone()[0]
-    assert kept == 256
+    assert kept == MAX_CANDIDATE_EVIDENCE
 
 
 def test_prepare_recall_render_invokes_recall_packet_current(tmp_path, monkeypatch):

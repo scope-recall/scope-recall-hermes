@@ -5,8 +5,12 @@ from __future__ import annotations
 import sqlite3
 
 from scope_recall.core.backup_primitives import BackupError
-from scope_recall.core.candidate_lifecycle import RULE_VERSION
-from scope_recall.core.candidate_tables import reachable_sql
+from scope_recall.core.candidate_lifecycle import MAX_CANDIDATE_EVIDENCE, RULE_VERSION
+from scope_recall.core.candidate_tables import (
+    EFFECTIVE_ORIGIN_SQL,
+    SYNCHRONOUS_UNANSWERABLE_REASONS_SQL,
+    reachable_sql,
+)
 from scope_recall.core.source_origin import ACTION as SOURCE_ORIGIN_ACTION
 
 # Dormancy changes the whole candidate and therefore requires the whole revision
@@ -146,16 +150,67 @@ WHERE e.retired AND e.subject_work_id IS NULL AND e.model_attempted_at IS NULL A
   AND e.evaluation_id<(SELECT max(evaluation_id) FROM candidate_evaluations)
 """
 
+# Superseded zero-cost synchronous rule rejections carry no model attempt or work item and are replaced
+# live on newer evidence; only an active reachable lifecycle's current fingerprint needs to survive.
+# Unary '+' keeps SQLite on a sequential INTEGER PRIMARY KEY scan instead of the global UNIQUE(work_id)
+# or candidate_evaluation_state index, and non-NULL completed_at keeps _QUIET/_DORMANT invariant.
+_SUPERSEDED_UNANSWERABLE = f"""
+SELECT e.evaluation_id,
+       length(CAST(e.candidate_ref AS BLOB)) + length(CAST(e.evidence_refs_json AS BLOB))
+       + length(CAST(e.evidence_fingerprint AS BLOB)) + length(CAST(e.rule_version AS BLOB))
+       + length(CAST(e.state AS BLOB)) + length(CAST(e.reason AS BLOB))
+       + length(CAST(e.created_at AS BLOB)) + length(CAST(e.completed_at AS BLOB))
+       + coalesce(length(CAST(e.failure_code AS BLOB)),0) AS bytes
+FROM candidate_evaluations e
+LEFT JOIN candidate_lifecycle l
+  ON l.candidate_ref=e.candidate_ref AND l.candidate_revision=e.candidate_revision
+WHERE +e.state='waiting_evidence'
+  AND e.reason IN ({SYNCHRONOUS_UNANSWERABLE_REASONS_SQL})
+  AND +e.work_id IS NULL AND e.model_attempted_at IS NULL AND e.result_digest IS NULL
+  AND julianday(e.created_at)<julianday(:cutoff)
+  AND julianday(e.completed_at)<julianday(:cutoff)
+  AND e.evaluation_id<(SELECT max(evaluation_id) FROM candidate_evaluations)
+  AND NOT (
+      l.candidate_ref IS NOT NULL AND {reachable_sql("l.")}
+      AND l.evidence_fingerprint=e.evidence_fingerprint AND l.rule_version=e.rule_version
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM work_items w
+      WHERE w.work_type='evaluate_candidate'
+        AND w.subject_ref='candidate:'||e.candidate_ref
+        AND w.subject_revision=e.evaluation_id
+  )
+"""
+
+_ALL_DELETIONS = f"{_DELETIONS} UNION {_SUPERSEDED_UNANSWERABLE}"
+
+# Exact inline predicate for rows in ``history`` that ``_ALL_DELETIONS`` removes.
+# Short-circuiting inside CASE prevents SQLite from decoding multi-GB ``evidence_refs_json``
+# overflow pages on millions of superseded rows before discarding them.
+_HISTORY_DELETED_PRED = f"""(
+    evaluation_id<(SELECT max(evaluation_id) FROM candidate_evaluations)
+    AND subject_work_id IS NULL AND model_attempted_at IS NULL AND result_digest IS NULL
+    AND (
+        (retired AND state IN ('waiting_evidence','obsolete','failed'))
+        OR (state='waiting_evidence' AND work_id IS NULL
+            AND reason IN ({SYNCHRONOUS_UNANSWERABLE_REASONS_SQL}))
+    )
+)"""
+
 # Model pacing uses the row count and latest attempt, while restatement uses
 # the union of judged references. Keep each unique ref in the newest eligible
 # terminal attempt that held it. A row that can reopen must never be a keeper.
 # A malformed list is untouched and cannot vouch for a ref in another row.
-_LISTS = """
+_LISTS = f"""
 , terminal_lists AS MATERIALIZED (
     SELECT evaluation_id, retired, model_attempted_at IS NOT NULL AS attempted,
            result_digest IS NOT NULL AS has_result
     FROM history
-    WHERE state<>'failed' AND json_type(evidence_refs_json)='array' AND json_array_length(evidence_refs_json)>0
+    WHERE state<>'failed'
+      AND CASE
+          WHEN {_HISTORY_DELETED_PRED} THEN 0
+          ELSE json_type(evidence_refs_json)='array' AND json_array_length(evidence_refs_json)>0
+      END
 ), attempt_refs AS (
     SELECT a.evaluation_id, r.value,
            max(a.evaluation_id) OVER (PARTITION BY a.candidate_ref,a.candidate_revision,r.value) AS keeper
@@ -181,29 +236,100 @@ _LISTS = """
 SELECT s.evaluation_id,s.refs,s.attempted,
        length(CAST(e.evidence_refs_json AS BLOB))-length(CAST(s.refs AS BLOB)) AS bytes
 FROM shortened s CROSS JOIN candidate_evaluations e USING (evaluation_id)
-WHERE e.evaluation_id NOT IN (SELECT evaluation_id FROM deletions)
-  AND length(CAST(e.evidence_refs_json AS BLOB))>length(CAST(s.refs AS BLOB))
+WHERE length(CAST(e.evidence_refs_json AS BLOB))>length(CAST(s.refs AS BLOB))
 """
 
-_EVALUATION_LISTS = f"{_EVALUATION_HISTORY}, deletions AS ({_DELETIONS}) {_LISTS}"
+_EVALUATION_LISTS = f"{_EVALUATION_HISTORY} {_LISTS}"
 
-# Candidate membership is the source-page cursor. Presence of both parents
-# suffices to preserve it, including blocked and non-current source versions.
+# Candidate membership is the source-page cursor for reachable candidates.
+# Orphans, closed non-dormant archived revisions, and oversized tail rows past MAX_CANDIDATE_EVIDENCE
+# are processed in three disjoint, low-memory passes (no multi-GB temp B-tree under temp_store=MEMORY).
+_EVIDENCE_BYTES = (
+    "length(CAST(x.candidate_ref AS BLOB)) + length(CAST(x.source_ref AS BLOB)) + length(CAST(x.observed_at AS BLOB))"
+)
+_EVIDENCE_ORPHANS_WHERE = """
+    julianday(x.observed_at)<julianday(:cutoff)
+    AND (NOT EXISTS (
+             SELECT 1 FROM candidate_lifecycle l
+             WHERE l.candidate_ref=x.candidate_ref AND l.candidate_revision=x.candidate_revision)
+         OR NOT EXISTS (
+             SELECT 1 FROM source_events s
+             WHERE s.event_id=x.source_ref AND s.source_revision=x.source_revision))
+"""
+_ARCHIVED_EVIDENCE_CANDIDATES = """
+    SELECT l.candidate_ref, l.candidate_revision
+    FROM candidate_lifecycle l
+    CROSS JOIN claims c ON c.claim_id=l.candidate_ref
+    WHERE l.processing_state='archived' AND l.reason<>'dormant_no_evidence'
+      AND (l.candidate_revision<c.current_revision
+           OR l.reason IN ('fact_retracted','unresolved_subject','person_kind_without_person'))
+      AND julianday(l.updated_at)<julianday(:cutoff)
+      AND EXISTS (
+          SELECT 1 FROM candidate_evidence ev
+          WHERE ev.candidate_ref=l.candidate_ref AND ev.candidate_revision=l.candidate_revision)
+      AND NOT EXISTS (
+          SELECT 1 FROM candidate_evaluations q
+          WHERE q.candidate_ref=l.candidate_ref AND q.candidate_revision=l.candidate_revision
+            AND (+q.state='queued'
+                 OR (+q.state='failed' AND (
+                     q.work_id IS NOT NULL OR q.model_attempted_at IS NOT NULL OR q.result_digest IS NOT NULL
+                     OR EXISTS (
+                         SELECT 1 FROM work_items w
+                         WHERE w.work_type='evaluate_candidate'
+                           AND w.subject_ref='candidate:'||q.candidate_ref
+                           AND w.subject_revision=q.evaluation_id
+                     )))))
+    ORDER BY l.candidate_ref, l.candidate_revision
+"""
+_ARCHIVED_EVIDENCE_WHERE = """
+    x.candidate_ref=:ref AND x.candidate_revision=:rev
+    AND julianday(x.observed_at)<julianday(:cutoff)
+    AND EXISTS (
+        SELECT 1 FROM source_events s
+        WHERE s.event_id=x.source_ref AND s.source_revision=x.source_revision)
+    AND NOT EXISTS (
+        SELECT 1 FROM candidate_source_triggers t
+        WHERE t.source_ref=x.source_ref AND t.source_revision=x.source_revision AND t.truncated=1)
+"""
+_BLOATED_EVIDENCE_CANDIDATES = f"""
+    WITH bloated AS (
+        SELECT candidate_ref, candidate_revision
+        FROM candidate_evidence
+        GROUP BY candidate_ref, candidate_revision
+        HAVING count(*)>:max_candidate_evidence
+    )
+    SELECT b.candidate_ref, b.candidate_revision
+    FROM bloated b
+    CROSS JOIN candidate_lifecycle l
+      ON l.candidate_ref=b.candidate_ref AND l.candidate_revision=b.candidate_revision
+    WHERE {reachable_sql("l.")}
+      AND NOT EXISTS (
+          SELECT 1 FROM candidate_evaluations q
+          WHERE q.candidate_ref=l.candidate_ref AND q.candidate_revision=l.candidate_revision
+            AND +q.state='queued')
+    ORDER BY b.candidate_ref, b.candidate_revision
+"""
+_BLOATED_TAIL_ROWS = f"""
+    SELECT tail.source_ref, tail.source_revision, tail.bytes
+    FROM (
+        SELECT x.source_ref, x.source_revision, x.observed_at, {_EVIDENCE_BYTES} AS bytes
+        FROM candidate_evidence x
+        CROSS JOIN source_events s
+          ON s.event_id=x.source_ref AND s.source_revision=x.source_revision
+        WHERE x.candidate_ref=:ref AND x.candidate_revision=:rev
+        ORDER BY (s.read_blocked=0) DESC,
+                 ({EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
+                 (s.suppressed=0) DESC,
+                 x.observed_at DESC, x.source_ref, x.source_revision DESC
+        LIMIT -1 OFFSET :max_candidate_evidence
+    ) tail
+    WHERE julianday(tail.observed_at)<julianday(:cutoff)
+      AND NOT EXISTS (
+          SELECT 1 FROM candidate_source_triggers t
+          WHERE t.source_ref=tail.source_ref AND t.source_revision=tail.source_revision AND t.truncated=1)
+"""
+
 _ORPHANS = {
-    "candidate_evidence": (
-        "candidate_ref,candidate_revision,source_ref,source_revision",
-        """SELECT candidate_ref,candidate_revision,source_ref,source_revision,
-                  length(CAST(candidate_ref AS BLOB)) + length(CAST(source_ref AS BLOB))
-                  + length(CAST(observed_at AS BLOB)) AS bytes
-           FROM candidate_evidence x
-           WHERE julianday(x.observed_at)<julianday(:cutoff)
-             AND (NOT EXISTS (
-                      SELECT 1 FROM candidate_lifecycle l
-                      WHERE l.candidate_ref=x.candidate_ref AND l.candidate_revision=x.candidate_revision)
-                  OR NOT EXISTS (
-                      SELECT 1 FROM source_events s
-                      WHERE s.event_id=x.source_ref AND s.source_revision=x.source_revision))""",
-    ),
     "candidate_trigger_terms": (
         "term,candidate_ref,candidate_revision",
         """SELECT term,candidate_ref,candidate_revision,
@@ -226,11 +352,59 @@ _ORPHANS = {
 }
 
 
+def _measure_evidence(conn: sqlite3.Connection, params: dict) -> dict[str, int]:
+    """Count and size candidate_evidence rows removable across orphan, archived, and over-cap passes."""
+    total_rows, total_bytes = conn.execute(
+        f"SELECT count(*), coalesce(sum({_EVIDENCE_BYTES}), 0) FROM candidate_evidence x "
+        f"WHERE {_EVIDENCE_ORPHANS_WHERE}",
+        params,
+    ).fetchone()
+    archived_sql = (
+        f"SELECT count(*), coalesce(sum({_EVIDENCE_BYTES}), 0) FROM candidate_evidence x "
+        f"WHERE {_ARCHIVED_EVIDENCE_WHERE}"
+    )
+    for ref, rev in conn.execute(_ARCHIVED_EVIDENCE_CANDIDATES, params).fetchall():
+        cnt, size = conn.execute(archived_sql, {**params, "ref": ref, "rev": rev}).fetchone()
+        total_rows += cnt
+        total_bytes += size
+    bloated_sql = f"SELECT count(*), coalesce(sum(bytes), 0) FROM ({_BLOATED_TAIL_ROWS})"
+    for ref, rev in conn.execute(_BLOATED_EVIDENCE_CANDIDATES, params).fetchall():
+        cnt, size = conn.execute(bloated_sql, {**params, "ref": ref, "rev": rev}).fetchone()
+        total_rows += cnt
+        total_bytes += size
+    return {"rows": total_rows, "estimated_bytes": total_bytes}
+
+
+def _trim_evidence(conn: sqlite3.Connection, params: dict) -> int:
+    """Apply the three disjoint candidate_evidence passes inside the caller's staging transaction."""
+    removed = conn.execute(f"DELETE FROM candidate_evidence AS x WHERE {_EVIDENCE_ORPHANS_WHERE}", params).rowcount
+    archived_del = f"DELETE FROM candidate_evidence AS x WHERE {_ARCHIVED_EVIDENCE_WHERE}"
+    for ref, rev in conn.execute(_ARCHIVED_EVIDENCE_CANDIDATES, params).fetchall():
+        removed += conn.execute(archived_del, {**params, "ref": ref, "rev": rev}).rowcount
+    delete_one = (
+        "DELETE FROM candidate_evidence "
+        "WHERE candidate_ref=? AND candidate_revision=? AND source_ref=? AND source_revision=?"
+    )
+    for ref, rev in conn.execute(_BLOATED_EVIDENCE_CANDIDATES, params).fetchall():
+        tail = [
+            (ref, rev, sref, srev)
+            for sref, srev, _ in conn.execute(_BLOATED_TAIL_ROWS, {**params, "ref": ref, "rev": rev}).fetchall()
+        ]
+        if tail:
+            removed += conn.executemany(delete_one, tail).rowcount
+    return removed
+
+
 def measure_candidates(conn: sqlite3.Connection, cutoff: str) -> dict[str, dict[str, int]]:
     """Count candidate changes and their minimum logical text bytes without writes."""
-    params = {"cutoff": cutoff, "rule_version": RULE_VERSION, "source_origin_action": SOURCE_ORIGIN_ACTION}
+    params = {
+        "cutoff": cutoff,
+        "rule_version": RULE_VERSION,
+        "source_origin_action": SOURCE_ORIGIN_ACTION,
+        "max_candidate_evidence": MAX_CANDIDATE_EVIDENCE,
+    }
     deleted, removed_bytes = conn.execute(
-        f"{_EVALUATION_HISTORY} SELECT count(*),coalesce(sum(bytes),0) FROM ({_DELETIONS})", params
+        f"{_EVALUATION_HISTORY} SELECT count(*),coalesce(sum(bytes),0) FROM ({_ALL_DELETIONS})", params
     ).fetchone()
     trimmed, saved_bytes, attempted = conn.execute(
         f"SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(attempted),0) FROM ({_EVALUATION_LISTS})",
@@ -245,8 +419,10 @@ def measure_candidates(conn: sqlite3.Connection, cutoff: str) -> dict[str, dict[
             "trimmed_unattempted_rows": trimmed - attempted,
         }
     }
-    selections = {"candidate_lifecycle": _DORMANT, **{table: query for table, (_, query) in _ORPHANS.items()}}
-    for table, query in selections.items():
+    count, size = conn.execute(f"SELECT count(*),coalesce(sum(bytes),0) FROM ({_DORMANT})", params).fetchone()
+    measured["candidate_lifecycle"] = {"rows": count, "estimated_bytes": size}
+    measured["candidate_evidence"] = _measure_evidence(conn, params)
+    for table, (_, query) in _ORPHANS.items():
         count, size = conn.execute(f"SELECT count(*),coalesce(sum(bytes),0) FROM ({query})", params).fetchone()
         measured[table] = {"rows": count, "estimated_bytes": size}
     return measured
@@ -254,11 +430,16 @@ def measure_candidates(conn: sqlite3.Connection, cutoff: str) -> dict[str, dict[
 
 def trim_candidates(conn: sqlite3.Connection, cutoff: str, measured: dict[str, dict[str, int]]) -> None:
     """Apply exactly the measured candidate changes inside the caller's copy transaction."""
-    params = {"cutoff": cutoff, "rule_version": RULE_VERSION, "source_origin_action": SOURCE_ORIGIN_ACTION}
+    params = {
+        "cutoff": cutoff,
+        "rule_version": RULE_VERSION,
+        "source_origin_action": SOURCE_ORIGIN_ACTION,
+        "max_candidate_evidence": MAX_CANDIDATE_EVIDENCE,
+    }
     # A top-level WITH hides SQLite's statement row count from Python sqlite3.
     deleted = conn.execute(
         "DELETE FROM candidate_evaluations WHERE evaluation_id IN "
-        f"({_EVALUATION_HISTORY} SELECT evaluation_id FROM ({_DELETIONS}))",
+        f"({_EVALUATION_HISTORY} SELECT evaluation_id FROM ({_ALL_DELETIONS}))",
         params,
     ).rowcount
     cleared = conn.execute(
@@ -280,6 +461,8 @@ def trim_candidates(conn: sqlite3.Connection, cutoff: str, measured: dict[str, d
         params,
     ).rowcount
     _verify_count(archived, measured["candidate_lifecycle"]["rows"])
+
+    _verify_count(_trim_evidence(conn, params), measured["candidate_evidence"]["rows"])
 
     for table, (keys, query) in _ORPHANS.items():
         removed = conn.execute(f"DELETE FROM {table} WHERE ({keys}) IN (SELECT {keys} FROM ({query}))", params).rowcount

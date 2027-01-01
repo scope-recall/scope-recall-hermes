@@ -1532,8 +1532,9 @@ def _prune_bloated_candidate_evidence(connection) -> None:
             LEFT JOIN source_events s
               ON s.event_id=e.source_ref AND s.source_revision=e.source_revision
             WHERE e.candidate_ref=? AND e.candidate_revision=?
-            ORDER BY ({_EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
-                     (s.event_id IS NOT NULL AND s.read_blocked=0 AND s.suppressed=0) DESC,
+            ORDER BY (s.event_id IS NOT NULL AND s.read_blocked=0) DESC,
+                     ({_EFFECTIVE_ORIGIN_SQL}='human_direct') DESC,
+                     (s.event_id IS NOT NULL AND s.suppressed=0) DESC,
                      e.observed_at DESC,e.source_ref,e.source_revision DESC
             LIMIT ?""",
             (ref, revision, int(cap)),

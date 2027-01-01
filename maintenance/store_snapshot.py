@@ -148,6 +148,7 @@ def detached_store_snapshot(
                 preserve_file_access(database, target, protect_acl=True)
             copy = cleanup.enter_context(closing(sqlite3.connect(target)))
             copy.execute("PRAGMA journal_mode=OFF")
+            copy.execute("PRAGMA cache_size=-131072")
             source.backup(copy)
         require_query_only(copy)
         copy.row_factory = sqlite3.Row
